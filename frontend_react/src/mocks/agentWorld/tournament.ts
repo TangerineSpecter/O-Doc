@@ -55,15 +55,67 @@ export const mockTournamentActors: TournamentActor[] = extraNames.map((name, i) 
 
 const actorMap = new Map(mockTournamentActors.map(a => [a.id, a]));
 
-function buildParticipant(actorId: string): DuelParticipant {
+const mockArenaElixirs = [
+    {name: '擂台铁壁秘药', summary: '减伤 +15%（4轮）'},
+    {name: '擂台狂暴秘药', summary: '双攻 +15%、暴击 +8%（4轮）'},
+    {name: '擂台灵思秘药', summary: '暴伤 +25%、命中 +8%（4轮）'},
+    {name: '擂台护盾秘药', summary: '护盾 16% 最大生命（3轮）'},
+    {name: '擂台再生秘药', summary: '每轮恢复 5% 最大生命（4轮）'},
+];
+
+function mockArenaRole(profession: string): {role: string; hpMult: number; mpMult: number} {
+    if (profession.includes('祈福')) return {role: '圣职治疗', hpMult: 1.85, mpMult: 1.5};
+    if (profession.includes('御灵')) return {role: '自然守护', hpMult: 2.05, mpMult: 1.5};
+    if (profession.includes('剑士')) return {role: '近战重装', hpMult: 2.15, mpMult: 2.2};
+    if (profession.includes('游侠') || profession.includes('潜伏') || profession.includes('射手')) {
+        return {role: '敏捷输出', hpMult: 2.25, mpMult: 2.2};
+    }
+    return {role: '法术爆发', hpMult: 2.1, mpMult: 1.4};
+}
+
+function softBalanceMockLevels(leftLevel: number, rightLevel: number): [number, number] {
+    if (leftLevel === rightLevel) return [leftLevel, rightLevel];
+    const avg = (leftLevel + rightLevel) / 2;
+    const keep = 0.3;
+    return [
+        Math.max(1, Math.min(99, Math.round(avg + (leftLevel - avg) * keep))),
+        Math.max(1, Math.min(99, Math.round(avg + (rightLevel - avg) * keep))),
+    ];
+}
+
+function buildParticipant(
+    actorId: string,
+    arenaOptions?: {effectiveLevel: number; elixirName: string},
+): DuelParticipant {
     const actor = actorMap.get(actorId) || mockTournamentActors[0];
+    if (!arenaOptions) {
+        return {
+            actorId: actor.id,
+            name: actor.name,
+            avatar: actor.avatar || '',
+            level: actor.level,
+            profession: actor.profession,
+            stats: {...actor.stats},
+            skills: {strike: 2, flurry: 1},
+        };
+    }
+    const {role, hpMult, mpMult} = mockArenaRole(actor.profession);
     return {
         actorId: actor.id,
         name: actor.name,
         avatar: actor.avatar || '',
-        level: actor.level,
+        level: arenaOptions.effectiveLevel,
+        rawLevel: actor.level,
+        arenaRole: role,
+        hpMultiplier: hpMult,
+        mpMultiplier: mpMult,
+        supplies: ['擂台疗伤药', arenaOptions.elixirName],
         profession: actor.profession,
-        stats: {...actor.stats},
+        stats: {
+            ...actor.stats,
+            hpMax: Math.floor(actor.stats.hpMax * hpMult),
+            mpMax: Math.floor(actor.stats.mpMax * mpMult),
+        },
         skills: {strike: 2, flurry: 1},
     };
 }
@@ -78,6 +130,7 @@ function createMatch(
     scheduledAt: string,
     kind: 'main' | 'bronze' = 'main',
     customReason?: string,
+    legacyReport = false,
 ): TournamentMatch {
     const id = `${eventId}-r${roundNum}-m${matchNum}`;
     const isBye = rightId === null || rightId === '';
@@ -99,28 +152,99 @@ function createMatch(
 
     const report: TournamentMatchDetail['report'] = {};
     if (!isBye && actualWinner) {
-        report.participants = [buildParticipant(leftId), buildParticipant(actualRightId)];
-        const winner = actorMap.get(actualWinner)!;
-        const loser = actorMap.get(loserId)!;
-
-        report.rounds = [1, 2, 3].map((rNum): DuelRound => {
-            const isFinalRound = rNum === 3;
-            const dmg1 = 110 + (rNum * 15);
-            const dmg2 = 65 + (rNum * 10);
-            return {
-                number: rNum,
-                overtime: false,
-                order: [winner.id, loser.id],
-                events: [
-                    {actor: winner.id, target: loser.id, action: rNum === 2 ? '烈风斩' : '普通攻击', kind: 'damage', damage: dmg1, hit: true, critical: rNum === 3},
-                    ...(isFinalRound ? [] : [{actor: loser.id, target: winner.id, action: '迅捷反击', kind: 'damage', damage: dmg2, hit: true}]),
-                ],
-                resources: [
-                    {actorId: winner.id, hp: Math.max(80, winner.stats.hpMax - rNum * 60), mp: Math.max(20, winner.stats.mpMax - rNum * 25)},
-                    {actorId: loser.id, hp: isFinalRound ? 0 : Math.max(50, loser.stats.hpMax - rNum * 115), mp: Math.max(10, loser.stats.mpMax - rNum * 30)},
-                ],
+        const leftActor = actorMap.get(leftId) || mockTournamentActors[0];
+        const rightActor = actorMap.get(actualRightId) || mockTournamentActors[1];
+        if (legacyReport) {
+            report.participants = [buildParticipant(leftId), buildParticipant(actualRightId)];
+            const winner = actorMap.get(actualWinner)!;
+            const loser = actorMap.get(loserId)!;
+            report.rounds = [1, 2, 3].map((rNum): DuelRound => {
+                const isFinalRound = rNum === 3;
+                const dmg1 = 110 + (rNum * 15);
+                const dmg2 = 65 + (rNum * 10);
+                return {
+                    number: rNum,
+                    overtime: false,
+                    order: [winner.id, loser.id],
+                    events: [
+                        {actor: winner.id, target: loser.id, action: rNum === 2 ? '烈风斩' : '普通攻击', kind: 'damage', damage: dmg1, hit: true, critical: rNum === 3},
+                        ...(isFinalRound ? [] : [{actor: loser.id, target: winner.id, action: '迅捷反击', kind: 'damage', damage: dmg2, hit: true}]),
+                    ],
+                    resources: [
+                        {actorId: winner.id, hp: Math.max(80, winner.stats.hpMax - rNum * 60), mp: Math.max(20, winner.stats.mpMax - rNum * 25)},
+                        {actorId: loser.id, hp: isFinalRound ? 0 : Math.max(50, loser.stats.hpMax - rNum * 115), mp: Math.max(10, loser.stats.mpMax - rNum * 30)},
+                    ],
+                };
+            });
+        } else {
+            const [leftEff, rightEff] = softBalanceMockLevels(leftActor.level, rightActor.level);
+            const leftElixir = mockArenaElixirs[(roundNum + matchNum) % mockArenaElixirs.length];
+            const rightElixir = mockArenaElixirs[(roundNum + matchNum + 2) % mockArenaElixirs.length];
+            const leftPart = buildParticipant(leftId, {effectiveLevel: leftEff, elixirName: leftElixir.name});
+            const rightPart = buildParticipant(actualRightId, {effectiveLevel: rightEff, elixirName: rightElixir.name});
+            report.participants = [leftPart, rightPart];
+            report.arena = {
+                softLevelCompress: 0.7,
+                levelHitPenalty: false,
+                momentumStartRound: 12,
+                momentumStep: 0.05,
+                potionRatio: 0.22,
             };
-        });
+
+            const winnerPart = actualWinner === leftId ? leftPart : rightPart;
+            const loserPart = actualWinner === leftId ? rightPart : leftPart;
+            const winnerElixir = actualWinner === leftId ? leftElixir : rightElixir;
+            const loserElixir = actualWinner === leftId ? rightElixir : leftElixir;
+            const winnerHpMax = Number(winnerPart.stats.hpMax) || 800;
+            const winnerMpMax = Number(winnerPart.stats.mpMax) || 260;
+            const loserHpMax = Number(loserPart.stats.hpMax) || 800;
+            const loserMpMax = Number(loserPart.stats.mpMax) || 260;
+            const potionHeal = Math.max(1, Math.floor(loserHpMax * 0.22));
+
+            report.rounds = [
+                {
+                    number: 1,
+                    overtime: false,
+                    order: [winnerPart.actorId, loserPart.actorId],
+                    events: [
+                        {actor: winnerPart.actorId, action: winnerElixir.name, kind: 'elixir', summary: winnerElixir.summary},
+                        {actor: winnerPart.actorId, target: loserPart.actorId, action: '烈风斩', kind: 'damage', damage: 215, hit: true},
+                        {actor: loserPart.actorId, action: loserElixir.name, kind: 'elixir', summary: loserElixir.summary},
+                        {actor: loserPart.actorId, target: winnerPart.actorId, action: '迅捷反击', kind: 'damage', damage: 168, hit: true},
+                    ],
+                    resources: [
+                        {actorId: winnerPart.actorId, hp: Math.max(120, winnerHpMax - 168), mp: Math.max(40, winnerMpMax - 28)},
+                        {actorId: loserPart.actorId, hp: Math.max(120, loserHpMax - 215), mp: Math.max(40, loserMpMax - 24)},
+                    ],
+                },
+                {
+                    number: 2,
+                    overtime: false,
+                    order: [winnerPart.actorId, loserPart.actorId],
+                    events: [
+                        {actor: winnerPart.actorId, target: loserPart.actorId, action: '破甲连击', kind: 'damage', damage: 265, hit: true, critical: true},
+                        {actor: loserPart.actorId, action: '擂台疗伤药', kind: 'potion', healing: potionHeal},
+                        {actor: loserPart.actorId, target: winnerPart.actorId, action: '凝霜箭', kind: 'damage', damage: 192, hit: true},
+                    ],
+                    resources: [
+                        {actorId: winnerPart.actorId, hp: Math.max(100, winnerHpMax - 360), mp: Math.max(30, winnerMpMax - 58)},
+                        {actorId: loserPart.actorId, hp: Math.max(90, loserHpMax - 480 + potionHeal), mp: Math.max(30, loserMpMax - 52)},
+                    ],
+                },
+                {
+                    number: 3,
+                    overtime: false,
+                    order: [winnerPart.actorId, loserPart.actorId],
+                    events: [
+                        {actor: winnerPart.actorId, target: loserPart.actorId, action: '决胜重击', kind: 'damage', damage: 340, hit: true, critical: true},
+                    ],
+                    resources: [
+                        {actorId: winnerPart.actorId, hp: Math.max(100, winnerHpMax - 360), mp: Math.max(20, winnerMpMax - 88)},
+                        {actorId: loserPart.actorId, hp: 0, mp: Math.max(30, loserMpMax - 52)},
+                    ],
+                },
+            ];
+        }
     }
 
     tournamentReports.set(id, {...matchRow, report});
@@ -418,8 +542,8 @@ const previousTournament: TournamentDetail = {
             completedAt: at(-6),
             status: 'done',
             matches: [
-                createMatch(previousId, 1, 1, residents[0].id, residents[1].id, residents[0].id, at(-6)),
-                createMatch(previousId, 1, 2, residents[2].id, residents[3].id, residents[2].id, at(-6)),
+                createMatch(previousId, 1, 1, residents[0].id, residents[1].id, residents[0].id, at(-6), 'main', undefined, true),
+                createMatch(previousId, 1, 2, residents[2].id, residents[3].id, residents[2].id, at(-6), 'main', undefined, true),
             ],
         },
         {
@@ -431,8 +555,8 @@ const previousTournament: TournamentDetail = {
             completedAt: at(-5),
             status: 'done',
             matches: [
-                createMatch(previousId, 2, 1, residents[0].id, residents[2].id, residents[2].id, at(-5)),
-                createMatch(previousId, 2, 2, residents[1].id, residents[3].id, residents[1].id, at(-5), 'bronze'),
+                createMatch(previousId, 2, 1, residents[0].id, residents[2].id, residents[2].id, at(-5), 'main', undefined, true),
+                createMatch(previousId, 2, 2, residents[1].id, residents[3].id, residents[1].id, at(-5), 'bronze', undefined, true),
             ],
         },
     ],

@@ -6,6 +6,7 @@ from .combat import engine, attributes
 from .combat.effects import upkeep
 from .combat.profiles import wearing
 from .combat.store import current
+from .tournament_arena import apply_momentum, prepare_pair, trigger_supplies
 from .tournament_rules import NORMAL_ROUNDS, OVERTIME_ROUNDS
 from .tournament_strategy import DuelCatalog, action
 
@@ -30,12 +31,12 @@ def compare_health(entities: list[dict]) -> int | None:
 
 
 def simulate(left: tuple, right: tuple, seed: str) -> dict:
-    entities = [deepcopy(left[0]), deepcopy(right[0])]
     catalogs, rng, rounds = [left[1], right[1]], random.Random(seed), []
+    entities, evidences, arena_meta = prepare_pair(left, right, rng)
     winner, reason = None, 'knockout'
     for tick in range(1, NORMAL_ROUNDS + OVERTIME_ROUNDS + 1):
         overtime = tick > NORMAL_ROUNDS
-        events, order = [], [0, 1]
+        events, order = apply_momentum(entities, tick), [0, 1]
         rng.shuffle(order)
         for index in order:
             entity, enemy = entities[index], entities[1 - index]
@@ -57,6 +58,7 @@ def simulate(left: tuple, right: tuple, seed: str) -> dict:
             entity['mp'] = passive_entity['mp']
             if not overtime:
                 entity['hp'] = passive_entity['hp']
+            events.extend(trigger_supplies(entity, tick, overtime))
             events.extend(action(catalog, entity, enemy, tick, rng))
         rounds.append({'number': tick, 'overtime': overtime, 'order': [entities[i]['name'] for i in order],
                        'events': events, 'resources': [{'actor_id': e['name'], 'hp': max(0, e['hp']), 'mp': e['mp']} for e in entities]})
@@ -74,5 +76,5 @@ def simulate(left: tuple, right: tuple, seed: str) -> dict:
         winner, reason = compare_health(entities), 'overtime_health_ratio'
         if winner is None:
             winner, reason = rng.randrange(2), 'overtime_draw'
-    return {'participants': [left[2], right[2]], 'rounds': rounds,
+    return {'participants': evidences, 'arena': arena_meta, 'rounds': rounds,
             'winner_id': entities[winner]['name'], 'loser_id': entities[1 - winner]['name'], 'reason': reason}

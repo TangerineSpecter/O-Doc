@@ -1,11 +1,17 @@
 import {createPortal} from 'react-dom';
 import {useEffect, useRef, useState} from 'react';
 import {useEscapeDismissal} from '../../hooks/useEscapeDismissal';
-import {Bot, Crown, Flame, Heart, Sparkles, Swords, X, Zap} from 'lucide-react';
-import type {DuelEvent, DuelParticipant, TournamentMatchDetail} from '../../types/api/tournament';
+import {Bot, Crown, Flame, FlaskConical, Heart, Scale, Sparkles, Swords, X, Zap} from 'lucide-react';
+import type {DuelArenaMeta, DuelEvent, DuelParticipant, TournamentMatchDetail} from '../../types/api/tournament';
 import {reasonLabel} from './tournamentLabels';
 
 function actionBadgeClass(event: DuelEvent) {
+    if (event.kind === 'arena_momentum') {
+        return 'bg-amber-50 text-amber-800 border-amber-200 font-semibold';
+    }
+    if (event.kind === 'elixir') {
+        return 'bg-indigo-50 text-indigo-700 border-indigo-200 font-medium';
+    }
     if (event.kind === 'heal' || event.kind === 'hot' || event.kind === 'passive_recovery') {
         return 'bg-emerald-50 text-emerald-700 border-emerald-200 font-medium';
     }
@@ -90,6 +96,18 @@ function EventRow({
     winnerId?: string;
     avatar?: string;
 }) {
+    if (event.kind === 'arena_momentum') {
+        return (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-amber-50/80 px-2 py-1.5 text-xs text-amber-800">
+                <Flame className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] leading-tight ${actionBadgeClass(event)}`}>
+                    {event.action}
+                </span>
+                {event.summary && <span className="font-medium text-amber-800">{event.summary}</span>}
+            </div>
+        );
+    }
+
     const isActorWinner = event.actor === winnerId;
     const actorName = names[event.actor] || event.actor;
     const targetName = event.target ? (names[event.target] || event.target) : '';
@@ -128,6 +146,11 @@ function EventRow({
                 ) : (
                     <span className="inline-flex items-center gap-1 font-bold text-rose-600">
                         造成 {event.damage} 伤害
+                        {Boolean(event.absorbed && event.absorbed > 0) && (
+                            <span className="text-[11px] font-medium text-slate-500">
+                                （护盾吸收 {event.absorbed}）
+                            </span>
+                        )}
                         {event.critical && (
                             <span className="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1 py-0.2 text-[10px] font-bold text-amber-800">
                                 <Sparkles className="h-2.5 w-2.5" />
@@ -147,6 +170,12 @@ function EventRow({
             {event.restored !== undefined && (
                 <span className="font-semibold text-sky-600">
                     恢复 {event.restored} 法力
+                </span>
+            )}
+
+            {event.summary && (
+                <span className={`font-medium ${event.kind === 'elixir' ? 'text-indigo-600' : 'text-slate-600'}`}>
+                    {event.summary}
                 </span>
             )}
         </div>
@@ -212,14 +241,31 @@ function ParticipantCard({
                     }`}>
                         <ParticipantAvatar avatar={avatar} name={participant.name} isWinner={isWinner} />
                     </div>
-                    <div>
-                        <div className="flex items-center gap-1.5">
+                    <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-sm font-bold text-slate-900">{participant.name}</span>
-                            <span className="rounded bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-500">
-                                Lv.{participant.level}
-                            </span>
+                            {participant.rawLevel !== undefined && participant.rawLevel !== participant.level ? (
+                                <span
+                                    title={`原始等级 Lv.${participant.rawLevel}，软天平调整至擂台 Lv.${participant.level}`}
+                                    className="rounded border border-indigo-200/80 bg-indigo-50 px-1.5 py-0.2 text-[10px] font-medium text-indigo-700"
+                                >
+                                    Lv.{participant.rawLevel} → 擂台 Lv.{participant.level}
+                                </span>
+                            ) : (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-500">
+                                    Lv.{participant.level}
+                                </span>
+                            )}
                         </div>
-                        <p className="text-xs text-slate-500">{participant.profession}</p>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                            <span>{participant.profession}</span>
+                            {participant.arenaRole && (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-600">
+                                    {participant.arenaRole}
+                                    {participant.hpMultiplier ? ` · 气血×${participant.hpMultiplier}` : ''}
+                                </span>
+                            )}
+                        </div>
                     </div>
                 </div>
 
@@ -266,6 +312,49 @@ function ParticipantCard({
                 <div>物防 <strong className="font-semibold text-slate-700">{participant.stats.physicalDefense}</strong></div>
                 <div>魔防 <strong className="font-semibold text-slate-700">{participant.stats.magicDefense}</strong></div>
             </div>
+
+            {participant.supplies && participant.supplies.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-slate-100 pt-2 text-[10px] text-slate-500">
+                    <FlaskConical className="h-3 w-3 shrink-0 text-indigo-500" />
+                    <span>配给</span>
+                    {participant.supplies.map((supply, idx) => (
+                        <span
+                            key={`${supply}-${idx}`}
+                            className="rounded border border-indigo-100 bg-indigo-50/70 px-1.5 py-0.2 text-[10px] font-medium text-indigo-700"
+                        >
+                            {supply}
+                        </span>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+}
+
+function ArenaRuleStrip({arena}: {arena: DuelArenaMeta}) {
+    const compressPct = Math.round((arena.softLevelCompress ?? 0.7) * 100);
+    const momentumRound = arena.momentumStartRound ?? 12;
+    const momentumStepPct = Math.round((arena.momentumStep ?? 0.05) * 100);
+    return (
+        <div className="mb-4 flex flex-wrap items-center gap-1.5 rounded-xl border border-indigo-100 bg-indigo-50/50 px-3.5 py-2 text-[11px] text-indigo-800">
+            <span className="inline-flex items-center gap-1 font-semibold text-indigo-900">
+                <Scale className="h-3.5 w-3.5 text-indigo-600" />
+                擂台均衡规则
+            </span>
+            <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-indigo-700 border border-indigo-100">
+                软天平压缩 {compressPct}% 等级差
+            </span>
+            {arena.levelHitPenalty === false && (
+                <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-indigo-700 border border-indigo-100">
+                    无跨级命中惩罚
+                </span>
+            )}
+            <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-indigo-700 border border-indigo-100">
+                定额擂台补给（不耗背包）
+            </span>
+            <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-indigo-700 border border-indigo-100">
+                第 {momentumRound} 回合起战意 +{momentumStepPct}%/轮
+            </span>
         </div>
     );
 }
@@ -373,7 +462,7 @@ export function TournamentReport({
                     ) : (
                         <>
                             {/* 胜负状态 Banner */}
-                            <div className="mb-4 flex items-center justify-between rounded-xl bg-slate-50 px-4 py-2.5 border border-slate-200/80">
+                            <div className="mb-3 flex items-center justify-between rounded-xl bg-slate-50 px-4 py-2.5 border border-slate-200/80">
                                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                                     <Flame size={14} className="text-orange-500" />
                                     战局结算：
@@ -387,6 +476,8 @@ export function TournamentReport({
                                     </span>
                                 )}
                             </div>
+
+                            {match.report.arena && <ArenaRuleStrip arena={match.report.arena} />}
 
                             {/* 双雄对峙选手卡片 */}
                             {participants.length === 2 && (

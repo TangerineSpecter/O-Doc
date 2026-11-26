@@ -83,7 +83,7 @@ def reduction(fighter: dict) -> float:
 
 
 def hit(attacker: dict, target: dict, rng, bonus=0) -> bool:
-    delta = target['level'] - attacker['level']
+    delta = 0 if attacker.get('ignore_level_hit_penalty') else target['level'] - attacker['level']
     probability = clamp(value(attacker, 'accuracy') - value(target, 'evasion') + bonus - .02 * max(0, delta) + .005 * max(0, -delta), .2, .98)
     return rng.random() < probability
 

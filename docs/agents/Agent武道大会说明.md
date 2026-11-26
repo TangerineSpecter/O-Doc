@@ -15,13 +15,18 @@
 
 ## 对战与战报
 
-每场直接读取当前职业、等级、技能和穿戴装备，无报名装备副本。双方使用真实数值、满血满蓝、空临时状态，每回合随机先后手；后台直接计算，无需打开页面。
+每场直接读取当前职业、等级、技能和穿戴装备，无报名装备副本。双方独立满血满蓝、空临时状态，每回合随机先后手；后台直接计算，无需打开页面。为避免 2～3 回合瞬秒及高等级单边碾压，擂台对战采用隔离于地牢探索的均衡规则（`tournament_arena.py`，不影响任何 PVE 数值与探索机制）：
+
+- **软天平等级压缩**：双方等级向两人均值压缩 70%（保留约 30% 等级领先优势），按各自真实职业路线重放成长并按等级差比例缩放已穿戴装备属性（保留原有品质与词条结构），同时在擂台内移除跨级命中惩罚。
+- **按职业定位扩容生命与法力**：按职业定位调整当场 `hp_max` / `mp_max`（乐律辅助 1.65 / 1.50、圣职治疗与圣职续航 1.85 / 1.50、自然守护 2.05 / 1.50、法术爆发 2.10 / 1.40、近战重装 2.15 / 2.20、敏捷输出 2.25 / 2.20），既给足多回合博弈空间，也避免治疗长局拖平与物理职业蓝量枯竭。
+- **擂台定额补给（不消耗真实背包）**：每场每人固定配给 1 瓶「擂台疗伤药」（血量低于 40% 时行动前自动触发，回复 22% 最大生命，不占出手回合，加赛禁疗阶段禁用）与 1 瓶按当场种子随机抽取的「擂台秘药」（铁壁减伤 / 狂暴双攻暴击 / 灵思暴伤命中 / 护盾 / 再生五选一，其中再生秘药在加赛禁用）。
+- **决胜战意**：第 12 回合起触发「擂台决胜战意」，双方所受伤害每回合递增 +5%（上限 +100%），确保中后期必有胜负转折。
 
 比赛使用独立行动策略，不调用模型，也不改变地牢探索的行动选择或技能结算。复用战斗引擎筛选已学、未被沉默、冷却完成且法力足够的有效技能；状态已存在的纯增益和正在持续的纯持续治疗不会重复选择。有候选时 95% 选择技能、5% 普攻，无候选时普攻。技能之间按效果评分抽取：生命低于 70% 时治疗进入候选并提高权重，低于 40% 进一步提高；低于 20% 且有可用治疗时只在治疗技能中抽取。治疗判定使用行动前的当前生命，持续治疗生效中不会重复施放；没有可用治疗时仍可攻击。技能仍按既有规则消耗法力、设置冷却和结算效果，加赛过滤治疗后不会将它作为治疗候选。旧战报是已保存的比赛事实，不重新计算。
 
-比赛状态独立于探索，不写实际血蓝、冷却、体力，不使用美食或消耗品，不发经验或魔物掉落。普通上限200回合，按剩余生命比例判胜；相同则进入最多50回合禁止生命恢复的加赛，最后仍相同则随机判胜。生命恢复限制同时覆盖主动治疗、持续治疗、被动生命恢复；法力恢复保留。双倒地随机判胜。
+比赛状态独立于探索，不写实际血蓝、冷却、体力，不消耗居民真实背包内的美食或药剂，不发经验或魔物掉落。普通上限 200 回合，按剩余生命比例判胜；相同则进入最多 50 回合禁止生命恢复的加赛，最后仍相同则随机判胜。生命恢复限制同时覆盖主动治疗、持续治疗、被动生命恢复、擂台疗伤药与再生秘药；法力恢复保留。双倒地随机判胜。
 
-战报保存稳定居民 ID、当场职业/属性/技能/装备依据、逐回合行动和血蓝、胜负原因。它是已经发生的事实，不用于锁定下一场配置。战斗与模型请求在数据库事务外运行，提交时复核本机许可、赛事状态及是否退出。
+战报保存稳定居民 ID、当场原始等级与软天平后擂台等级、定位倍率、配给清单、属性/技能/装备依据、逐回合行动和血蓝、胜负原因。新字段直接保存在既有 `TournamentMatch.report` JSON 中，无需数据库迁移，与 `tournament_schema_version=2` 同步协议和历史战报向后兼容；它是已经发生的事实，不用于锁定下一场配置。战斗与模型请求在数据库事务外运行，提交时复核本机许可、赛事状态及是否退出。
 
 ## 奖励与处置
 
@@ -63,13 +68,13 @@ Agent 世界工具栏「武道大会」打开当前赛事、赛程、奖品、�
 
 ## 代码入口
 
-- 后端：`system_settings/agent_world/tournament_{models,rules,service,battle,strategy,rewards,decision,runner,queries,views,sync}.py`。
+- 后端：`system_settings/agent_world/tournament_{models,rules,service,battle,arena,strategy,rewards,decision,runner,queries,views,sync}.py`。
 - 调度：`world_cycle.tick` 分派独立大会后台线程，使用本机租约及提交许可复核。
 - 资产：`combat/facts.py`、`combat/sync.py`、`alchemy_integrity.py`、共用 `inventory_stock.py`；同步总入口 `utils/sync_manager.py`。
-- 前端：`components/Tournament/`、`hooks/useTournament.ts`、`api/tournament.ts`、`types/api/tournament.ts`；流程配置在 `decisionProcessGuides.ts` 和 `DecisionProcessInfo.tsx`。
+- 前端：`components/Tournament/`、`hooks/useTournament.ts`、`api/tournament.ts`、`types/api/tournament.ts`；流程配置在 `decisionProcessGuides.ts`、`decisionGuides/independent.ts` 和 `DecisionProcessInfo.tsx`。
 - 决战纪念图：`tournament_art_prompt.py`、`tournament_art_views.py`、`api/tournamentArt.ts`、`components/Tournament/TournamentArtDialog.tsx`；数据库迁移 `0097_tournament_illustration`。
-- Local 模式样例：`mocks/agentWorld/tournament.ts` 与 `routes.ts` 提供当前八十人赛（含预选与三人半决赛轮空）、历届四人赛、金蓝装备、一星药水和文字战报；沿用顶部样例、空数据、加载中、接口错误场景，不请求后端。
-- 自动化：`system_settings/agent_world/test_tournaments.py`；测试必须使用隔离数据库、模拟外部服务。
+- Local 模式样例：`mocks/agentWorld/tournament.ts` 与 `routes.ts` 提供当前八十人赛（含预选、三人半决赛轮空与擂台均衡规则战报）、历届四人赛（含旧格式历史战报兼容样例）、金蓝装备、一星药水和文字战报；沿用顶部样例、空数据、加载中、接口错误场景，不请求后端。
+- 自动化：`system_settings/agent_world/test_tournaments.py`、`system_settings/agent_world/test_tournament_arena.py`；数据库集成测试必须使用隔离数据库、模拟外部服务。
 
 ## 验证边界
 
