@@ -802,7 +802,11 @@ class WorldAction(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        indexes = [models.Index(fields=['actor_id', 'consumed_at'], name='world_action_actor_time')]
+        indexes = [
+            models.Index(fields=['actor_id', 'consumed_at'], name='world_action_actor_time'),
+            models.Index(fields=['status', 'effects_done'], name='world_action_status_done'),
+            models.Index(fields=['status', 'updated_at'], name='world_action_status_upd'),
+        ]
 
 
 class AgentRunRecord(models.Model):
@@ -878,6 +882,9 @@ class AgentRunRecord(models.Model):
         verbose_name = 'Agent 执行记录'
         verbose_name_plural = verbose_name
         ordering = ['-started_at', '-created_at']
+        indexes = [
+            models.Index(fields=['agent', 'started_at'], name='agent_run_agent_started'),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=['parent_record', 'source_agent', 'agent', 'followup_depth'],

@@ -47,31 +47,37 @@ class CombatView(APIView):
     def get(self,request,identity=None):
         owner=get_current_user_identifier(request)
         try:
+            if self.kind=='catalog':return respond(queries.catalog_view())
+            if self.kind=='config':return respond(queries.config(owner))
+            if self.kind=='profile':
+                agent=actor_for(owner,identity)
+                from ..life_time import local_time, storage_time
+                if CombatProfile.objects.filter(
+                    pk=identity, owner_id=owner, rest_until__isnull=False,
+                    rest_until__lte=storage_time(local_time()),
+                ).exists():
+                    with farm_gate(),transaction.atomic():
+                        profile=CombatProfile.objects.select_for_update().filter(pk=identity,owner_id=owner).first()
+                        if profile:profiles.recover_expired_rest(profile)
+                return respond(queries.profile_view(owner,agent))
+            if self.kind=='party_events':
+                from .party_models import AdventureParty, AdventureEvent
+                party=get_object_or_404(AdventureParty,pk=identity,owner_id=owner)
+                before=int(request.GET.get('before',party.head+1))
+                if before<1:raise ValueError('战报游标无效')
+                events=list(AdventureEvent.objects.filter(party_id=party.pk,sequence__lt=before).order_by('-sequence')[:40])
+                return respond({'events':[{'id':e.pk,'sequence':e.sequence,'kind':e.kind,'payload':e.payload} for e in reversed(events)],
+                    'has_more':bool(events and events[-1].sequence>1)})
+            if self.kind=='adventure_options':
+                from .party_options import options
+                return respond(options(owner,actor_for(owner,identity)))
+            if self.kind=='history':
+                profile=CombatProfile.objects.filter(pk=identity,owner_id=owner).first()
+                if not profile:actor_for(owner,identity)
+                page=int(request.GET.get('page',1))
+                if page<1:raise ValueError('页码无效')
+                return respond(queries.history(owner,identity,page))
             with farm_gate(),transaction.atomic():
-                if self.kind=='catalog':return respond(queries.catalog_view())
-                if self.kind=='config':return respond(queries.config(owner))
-                if self.kind=='profile':
-                    agent=actor_for(owner,identity)
-                    profile=CombatProfile.objects.select_for_update().filter(pk=identity,owner_id=owner).first()
-                    if profile:profiles.recover_expired_rest(profile)
-                    return respond(queries.profile_view(owner,agent))
-                if self.kind=='party_events':
-                    from .party_models import AdventureParty, AdventureEvent
-                    party=get_object_or_404(AdventureParty,pk=identity,owner_id=owner)
-                    before=int(request.GET.get('before',party.head+1))
-                    if before<1:raise ValueError('战报游标无效')
-                    events=list(AdventureEvent.objects.filter(party_id=party.pk,sequence__lt=before).order_by('-sequence')[:40])
-                    return respond({'events':[{'id':e.pk,'sequence':e.sequence,'kind':e.kind,'payload':e.payload} for e in reversed(events)],
-                        'has_more':bool(events and events[-1].sequence>1)})
-                if self.kind=='adventure_options':
-                    from .party_options import options
-                    return respond(options(owner,actor_for(owner,identity)))
-                if self.kind=='history':
-                    profile=CombatProfile.objects.filter(pk=identity,owner_id=owner).first()
-                    if not profile:actor_for(owner,identity)
-                    page=int(request.GET.get('page',1))
-                    if page<1:raise ValueError('页码无效')
-                    return respond(queries.history(owner,identity,page))
                 run=get_object_or_404(Exploration,pk=identity,owner_id=owner)
                 cursor=int(request.GET.get('cursor',0))
                 if cursor<0:raise ValueError('游标无效')

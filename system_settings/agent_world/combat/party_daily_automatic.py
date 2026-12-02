@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 AUTO_ENV = 'ODOC_COMBAT_DAILY_AUTO'
 INTERVAL_SECONDS = 300
+REBUILD_INTERVAL_SECONDS = 3600
 PAGE_PAUSE_SECONDS = 1
 ERROR_RETRY_SECONDS = 30
 
@@ -65,6 +66,7 @@ def _run_loop(stop):
     solo_cursor = ''
     rebuild_cursor = ''
     next_cycle_at = time.monotonic() + INTERVAL_SECONDS
+    next_rebuild_at = 0.0
     while not stop.is_set():
         # While a large backlog is draining, revisit the beginning at least
         # every five minutes so newly completed IDs before the cursor are not
@@ -111,7 +113,7 @@ def _run_loop(stop):
                     logger.info('已校验并压缩 %s 场旧战斗，清理个人回合 %s 条、共同回合 %s 条',
                                 cleaned['cleaned'], cleaned['round_facts'], cleaned['round_events'])
                 more = bool(cleaned and cleaned['has_more'])
-                if not more and (not cleaned or not cleaned['cleaned']):
+                if not more and (not cleaned or not cleaned['cleaned']) and (rebuild_cursor or now >= next_rebuild_at):
                     from .archived_daily_rebuild import automatic_batch as rebuild_batch
                     rebuilt = rebuild_batch(after=rebuild_cursor)
                     for item in rebuilt['failures']:
@@ -119,6 +121,8 @@ def _run_loop(stop):
                     if rebuilt['rebuilt']:
                         logger.info('已从结算重建 %s 场战斗每日统计', rebuilt['rebuilt'])
                     rebuild_cursor = rebuilt['next_after'] if rebuilt['has_more'] else ''
+                    if not rebuild_cursor:
+                        next_rebuild_at = time.monotonic() + REBUILD_INTERVAL_SECONDS
                     more = rebuilt['has_more'] or bool(rebuilt['rebuilt'])
             delay = PAGE_PAUSE_SECONDS if more else INTERVAL_SECONDS
         except Exception:

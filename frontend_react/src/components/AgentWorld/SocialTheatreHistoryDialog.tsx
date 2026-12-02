@@ -164,7 +164,7 @@ export default function SocialTheatreHistoryDialog({onClose, onRelationsChanged,
         let active = true;
         let fetching = false;
         const refreshTriggeredEvent = async () => {
-            if (fetching) return;
+            if (fetching || document.hidden) return;
             fetching = true;
             try {
                 const latest = await getSocialTheatreEvent(pollingId);
@@ -192,9 +192,12 @@ export default function SocialTheatreHistoryDialog({onClose, onRelationsChanged,
             }
         };
         const timer = window.setInterval(() => {void refreshTriggeredEvent();}, 5000);
+        const onVisibility = () => {if (!document.hidden) void refreshTriggeredEvent();};
+        document.addEventListener('visibilitychange', onVisibility);
         return () => {
             active = false;
             window.clearInterval(timer);
+            document.removeEventListener('visibilitychange', onVisibility);
         };
     }, [pollingId]);
 

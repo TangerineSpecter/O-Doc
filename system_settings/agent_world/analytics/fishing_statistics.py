@@ -16,7 +16,7 @@ def load_fishing_statistics(owner, start, end, residents, *, include_daily=False
                    'escaped': 0, 'empty': 0, 'junk': 0, 'experience': 0,
                    'ordinaryCatches': 0, 'ordinaryCatchRate': None}
             for actor, resident in residents.items()}
-    trips = FishingTrip.objects.filter(owner_id=owner, actor_id__in=rows)
+    trips = FishingTrip.objects.filter(owner_id=owner, actor_id__in=rows, ended_at__isnull=False)
     for actor in trips.filter(departed_at__gte=start, departed_at__lt=end).values_list('actor_id', flat=True):
         rows[actor]['trips'] += 1
     covered = set()
@@ -26,8 +26,10 @@ def load_fishing_statistics(owner, start, end, residents, *, include_daily=False
         for actor, counters in totals.items():
             for key, value in counters.items():
                 rows[actor][key] += value
-    # Event facts are counted even if their trip departed before the selected dates.
+    # Event facts are counted even if their trip departed before the selected dates,
+    # once the fishing trip itself has ended.
     events = FishingEvent.objects.filter(trip__owner_id=owner, trip__actor_id__in=rows,
+        trip__ended_at__isnull=False,
         created_at__gte=start, created_at__lt=end, kind__in=['cast', 'duel_end']).exclude(trip_id__in=covered)
     for actor, kind, data, trip_id, event_id in events.values_list('trip__actor_id', 'kind', 'data', 'trip_id', 'pk'):
         try:

@@ -78,3 +78,6 @@ class InvestmentCache(models.Model):
 
     class Meta:
         app_label = 'system_settings'
+        indexes = [
+            models.Index(fields=['expires_at'], name='investment_cache_expires'),
+        ]

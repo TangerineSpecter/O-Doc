@@ -46,7 +46,7 @@ class BountyView(APIView):
                 raise ValueError
         except ValueError:
             return valid_result('页码无效', status=400)
-        rows = Bounty.objects.filter(owner_id=owner)
+        rows = Bounty.objects.filter(owner_id=owner).select_related('agent', 'article').defer('article__content')
         status = (request.query_params.get('status') or '').strip()
         if status:
             wanted = [value for value in status.split(',') if value]

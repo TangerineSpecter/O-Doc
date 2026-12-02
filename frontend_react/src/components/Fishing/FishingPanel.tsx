@@ -8,6 +8,7 @@ import {FishingTripDetails} from './FishingTripDetails';
 import {FishingResidentCard} from './FishingResidentCard';
 import {FishPortrait} from './FishPortrait';
 import {FishingScene} from './FishingScene';
+import type {FishingSpot} from './scene/sceneModel';
 import {fishArtIdForName} from './fishVisuals';
 import './fishingAtlas.css';
 
@@ -21,9 +22,17 @@ export function FishingPanel({initialTripId = ''}: {initialTripId?: string}) {
     const openTasks = useOpenTaskAllocation();
     const [now, setNow] = useState(Date.now);
     const [activeTab, setActiveTab] = useState<'scene' | 'records'>('scene');
-    useEffect(() => {const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer);}, []);
+    const [sceneSpot, setSceneSpot] = useState<FishingSpot>('pond');
     const {data} = state;
     const latestTrip = data?.items[0];
+    const activeCount = data?.active.length ?? 0;
+    useEffect(() => {
+        if (activeTab !== 'scene' || activeCount === 0) return undefined;
+        const timer = window.setInterval(() => {
+            if (!document.hidden) setNow(Date.now());
+        }, 1000);
+        return () => window.clearInterval(timer);
+    }, [activeTab, activeCount]);
 
     const filteredItems = state.history?.items || [];
     const historyTotal = state.history?.total || 0;
@@ -150,8 +159,8 @@ export function FishingPanel({initialTripId = ''}: {initialTripId?: string}) {
                     </div>
 
                     <div className="min-h-0 flex-1 overflow-y-auto pr-0.5 scrollbar-hide">
-                        <div className={`space-y-4 ${activeTab === 'scene' ? '' : 'hidden'}`}>
-                            <FishingScene trips={data.active} enabled={data.enabled}/>
+                        {activeTab === 'scene' ? <div className="space-y-4">
+                            <FishingScene trips={data.active} enabled={data.enabled} spot={sceneSpot} onSpotChange={setSceneSpot}/>
                             <section aria-label="当前出钓">
                                 <div className="mb-2 flex items-center gap-1.5">
                                     <Waves className="h-3.5 w-3.5 text-teal-600"/>
@@ -210,9 +219,8 @@ export function FishingPanel({initialTripId = ''}: {initialTripId?: string}) {
                                     </div>
                                 )}
                             </section>
-                        </div>
-
-                        <div className={`space-y-4 ${activeTab === 'records' ? '' : 'hidden'}`}>
+                        </div> : (
+                        <div className="space-y-4">
                             <section aria-label="出钓档案">
                                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                                     <div className="flex items-center gap-1.5">
@@ -273,7 +281,7 @@ export function FishingPanel({initialTripId = ''}: {initialTripId?: string}) {
                                     </div>
                                 )}
                             </section>
-                        </div>
+                        </div>)}
                     </div>
                 </div>
             </div>

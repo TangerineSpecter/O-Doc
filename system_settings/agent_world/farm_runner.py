@@ -293,6 +293,35 @@ def run_farm_opportunity(task, scheduler=None, *, key=None, manual=False, locked
     return record
 
 
+def _farm_needs_advance(state: dict, now_ts: float, *, min_checkpoint_seconds: float = 300) -> bool:
+    if not isinstance(state, dict):
+        return True
+    if 'inventory_snapshot' in state:
+        return True
+    for plot in state.get('plots') or ():
+        crop = plot.get('crop') if isinstance(plot, dict) else None
+        if not crop or crop.get('grown', 0) >= (crop.get('rules') or {}).get('growth_seconds', 0):
+            continue
+        checked = crop.get('checked_at', 0)
+        if now_ts <= checked:
+            continue
+        remaining = crop['rules']['growth_seconds'] - crop['grown']
+        if (now_ts - checked) >= remaining or (now_ts - checked) >= min_checkpoint_seconds:
+            return True
+    for animal in state.get('animals') or ():
+        cycle = animal.get('cycle') if isinstance(animal, dict) else None
+        if not cycle or cycle.get('result'):
+            continue
+        checked = cycle.get('checked_at', 0)
+        if now_ts <= checked:
+            continue
+        needed = cycle['rules']['period_seconds'] - cycle['grown']
+        elapsed = max(0, min(now_ts, animal.get('fed_until', 0)) - checked)
+        if elapsed >= needed or (now_ts - checked) >= min_checkpoint_seconds:
+            return True
+    return False
+
+
 def tick_farms(scheduler, token, enabled):
     from datetime import timedelta
     stale = timezone.now() - timedelta(minutes=15)
@@ -304,9 +333,11 @@ def tick_farms(scheduler, token, enabled):
         finish(action, scheduler)
     if not enabled:
         return
-    # 即使任务暂停，也继续已承诺的自然生长；不自动补料或重做经营。
-    for farm_id in AgentFarm.objects.values_list('pk', flat=True):
-        advance_farm(farm_id)
+    # 即使任务暂停，也继续已承诺的自然生长；仅在到期成熟/产出或达到检查点间隔时落库，避免每 30s 重写整份 state JSON。
+    now_ts = timezone.now().timestamp()
+    for farm_id, state in AgentFarm.objects.values_list('pk', 'state'):
+        if _farm_needs_advance(state, now_ts):
+            advance_farm(farm_id)
     from .farm_automation import tick_automation
     tick_automation(token)
     return

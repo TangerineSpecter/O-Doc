@@ -205,16 +205,26 @@ def tick_automation(world_token: str) -> None:
     from .life_scope import allowed
     from .travel_candidates import travelling_ids
     now = timezone.now()
+    slot = int(now.timestamp() // 1800)
     travellers = travelling_ids()
+    farm_tasks = list(AgentTask.objects.filter(task_kind='farm', enabled=True))
     for farm in AgentFarm.objects.all():
+        has_active_plan = isinstance(farm.state, dict) and any(
+            isinstance(plan, dict) and plan.get('activated_at') and plan.get('status') == 'active'
+            for plan in (farm.state.get('planting_plans') or {}).values()
+        )
         if farm.pk in travellers:
-            note_wait(farm.pk, 'travel', '旅行中，等待返回后继续队列', now)
+            if has_active_plan:
+                note_wait(farm.pk, 'travel', '旅行中，等待返回后继续队列', now)
             continue
         # Harvesting remains available even before today's start or without a daily plan.
-        task = next((t for t in AgentTask.objects.filter(task_kind='farm', enabled=True)
+        task = next((t for t in farm_tasks
                      if t.farm_config.get('owner_id') == farm.owner_id and allowed(t, farm.pk)), None)
         if not task:
-            note_wait(farm.pk, 'paused', '居民暂停或农场任务停用，等待恢复', now)
+            if has_active_plan:
+                note_wait(farm.pk, 'paused', '居民暂停或农场任务停用，等待恢复', now)
+            continue
+        if isinstance(farm.state, dict) and farm.state.get('planting_last_tick') == slot:
             continue
         with execution_lease(AgentExecutionLease, {'agent_id': farm.pk}) as token:
             if not token:

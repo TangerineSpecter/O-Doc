@@ -32,11 +32,14 @@ def batch_actuals(items):
         if opportunities:
             ops.update({pk: keys[key] for pk, key in model.objects.filter(opportunity_id__in=opportunities).values_list('pk', 'opportunity_id')})
     exploration_ids, fishing_ids = {}, {}
-    for model, kind, mapping in ((Exploration, 'exploration', exploration_ids), (FishingTrip, 'fishing', fishing_ids)):
+    for model, kind, mapping, fields in (
+        (Exploration, 'exploration', exploration_ids, ('id', 'life_item_id', 'ended_at')),
+        (FishingTrip, 'fishing', fishing_ids, ('id', 'life_item_id', 'departed_at', 'ended_at')),
+    ):
         ids = [i.pk for i in items if i.activity == kind]
         if not ids:
             continue
-        for run in model.objects.filter(life_item_id__in=ids):
+        for run in model.objects.filter(life_item_id__in=ids).only(*fields):
             mapping[run.pk] = run.life_item_id
             value = values[run.life_item_id]
             value['domain_detail'] = {'kind': kind, 'id': run.pk}
@@ -50,7 +53,7 @@ def batch_actuals(items):
     supply_sessions = {hashlib.sha256((pk + ':market').encode()).hexdigest(): identity for pk, identity in exploration_ids.items()}
     query |= Q(result__session_id__in=list(supply_sessions))
     actor_ids = {i.actor_id for i in items}
-    for action in WorldAction.objects.filter(query, actor_id__in=actor_ids, status='success').order_by('consumed_at', 'pk'):
+    for action in WorldAction.objects.filter(query, actor_id__in=actor_ids, status='success').only('id', 'result', 'energy_cost', 'consumed_at').order_by('consumed_at', 'pk'):
         result = action.result or {}
         identity = (ops.get(result.get('operation_id')) or exploration_ids.get(result.get('exploration_id'))
                     or fishing_ids.get(result.get('fishing_trip_id')) or supply_sessions.get(result.get('session_id')) or keys.get(action.pk))
@@ -60,7 +63,7 @@ def batch_actuals(items):
         value['actual_energy_cost'] = str(Decimal(value['actual_energy_cost'] or '0') + action.energy_cost)
         value['actual_started_at'] = value['actual_started_at'] or iso(action.consumed_at)
     record_items = {i.record_id: i for i in items if i.record_id and i.status in ('completed', 'failed', 'cancelled')}
-    for record in AgentRunRecord.objects.filter(pk__in=record_items):
+    for record in AgentRunRecord.objects.filter(pk__in=record_items).only('id', 'steps'):
         value = values[record_items[record.pk].pk]
         last = (record.steps or [{}])[-1]
         if not value['actual_ended_at'] and last.get('status') in ('success', 'failed') and last.get('time'):

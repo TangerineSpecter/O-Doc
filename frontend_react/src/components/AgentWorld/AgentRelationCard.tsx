@@ -1,5 +1,3 @@
-import {useState} from 'react';
-import {useAgentRelation} from '../../hooks/useAgentRelation';
 import {useAgentRelationChart} from '../../hooks/useAgentRelationChart';
 import type {AgentRelationEdge, AgentRelationGraph} from '../../types/api/setting';
 import {RELATION_TIER_COLORS, relationNodeName} from '../../utils/relationGraph';
@@ -12,6 +10,8 @@ interface AgentRelationCardProps {
     graph: AgentRelationGraph | null;
     loading: boolean;
     error: string;
+    showDeparted: boolean;
+    onToggleDeparted: (checked: boolean) => void;
     selectedEdge: AgentRelationEdge | null;
     onSelectEdge: (edge: AgentRelationEdge | null) => void;
     onSelectAgent: (agentId: string) => void;
@@ -19,19 +19,16 @@ interface AgentRelationCardProps {
 }
 
 export default function AgentRelationCard({
-    graph: currentGraph,
-    loading: currentLoading,
-    error: currentError,
+    graph,
+    loading,
+    error,
+    showDeparted,
+    onToggleDeparted,
     selectedEdge: currentSelectedEdge,
     onSelectEdge,
     onSelectAgent,
     onClose,
 }: AgentRelationCardProps) {
-    const [showDeparted, setShowDeparted] = useState(false);
-    const history = useAgentRelation(showDeparted, true);
-    const graph = showDeparted ? history.graph : currentGraph;
-    const loading = showDeparted ? history.loading : currentLoading;
-    const error = showDeparted ? history.error : currentError;
     const selectedEdge = graph?.edges.some(edge => edge.sourceId === currentSelectedEdge?.sourceId
         && edge.targetId === currentSelectedEdge?.targetId) ? currentSelectedEdge : null;
 
@@ -42,7 +39,7 @@ export default function AgentRelationCard({
             <Checkbox
                 checked={showDeparted}
                 onChange={checked => {
-                    setShowDeparted(checked);
+                    onToggleDeparted(checked);
                     onSelectEdge(null);
                 }}
                 label="显示已离开居民"

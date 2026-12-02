@@ -101,6 +101,10 @@ class WorldLedger(models.Model):
 
     class Meta:
         app_label = 'system_settings'
+        indexes = [
+            models.Index(fields=['agent_id', 'created_at'], name='world_ledger_agent_time'),
+            models.Index(fields=['created_at'], name='world_ledger_created_at'),
+        ]
 
 
 class WorldIncomeEvent(models.Model):

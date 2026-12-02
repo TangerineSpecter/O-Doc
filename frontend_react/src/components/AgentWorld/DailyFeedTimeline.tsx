@@ -258,16 +258,17 @@ function RecordCard({event, residents, onOpen}: {event: DailyFeedEvent; resident
     return <AgentActivityCard activity={activity} onOpenRun={() => onOpen(event)} onOpenArtifact={() => onOpen(event)}/>;
 }
 
-export default function DailyFeedTimeline({actorId, residents, onOpen, onSummary, refreshToken = 0}: {
+export default function DailyFeedTimeline({actorId, residents, onOpen, onSummary, refreshToken = 0, paused = false}: {
     actorId: string;
     residents: AgentWorldAgentStatus[];
     onOpen: (event: DailyFeedEvent) => void;
     onSummary?: (value: {date: string; total: number; actorCounts: Record<string, number>}) => void;
     refreshToken?: number;
+    paused?: boolean;
 }) {
     const [category, setCategory] = useState<DailyFeedCategory>('all');
     const tabsScrollRef = useHorizontalWheelScroll<HTMLDivElement>();
-    const feed = useDailyFeed(actorId, category);
+    const feed = useDailyFeed(actorId, category, 20, false, paused);
     const loadMoreRef = useLoadMoreOnScroll({
         hasMore: Boolean(feed.result?.hasMore),
         loading: feed.loading || feed.loadingMore,

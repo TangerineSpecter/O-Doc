@@ -1,5 +1,5 @@
 import WorldDialogSuspense from '../components/AgentWorld/WorldDialogSuspense';
-import {lazy, useCallback, useEffect, useRef, useState} from 'react';
+import {lazy, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import WorldOrbitLoader from '../components/AgentWorld/WorldOrbitLoader';
 import {Activity, ArrowLeft, BarChart3, Bot, BookOpenText, CalendarDays, ClipboardList, Fish, MessageCircle, MessagesSquare, Settings, Sprout, Store, TrendingUp, Ticket, Trophy} from 'lucide-react';
 import {useNavigate, useSearchParams} from 'react-router-dom';
@@ -60,7 +60,6 @@ export default function AgentWorldPage() {
     const [travelArchiveId, setTravelArchiveId] = useState('');
     const [momentDetailId, setMomentDetailId] = useState<string | null>(null);
     const [feedRefreshToken, setFeedRefreshToken] = useState(0);
-    const {event: latestTheatreEvent} = useSocialTheatreLatest(feedRefreshToken);
     const closeLife = useCallback(() => setLifeOpen(false), []);
     const [investmentOpen, setInvestmentOpen] = useState(false);
     const [feedViewKey, setFeedViewKey] = useState(0);
@@ -122,7 +121,16 @@ export default function AgentWorldPage() {
             setQuery(next, {replace: true});
         }
     };
-    const world = useAgentWorld();
+    const [selectedActivity, setSelectedActivity] = useState<AgentActivityData | null>(null);
+    const [panel, setPanel] = useState<'graph' | 'attributes' | null>(null);
+    const [relationIncludeDeparted, setRelationIncludeDeparted] = useState(false);
+    const anyDialogOpen = analyticsActor !== null || socialTheatreHistoryOpen || usageOpen || lifeOpen
+        || Boolean(travelArchiveId) || Boolean(momentDetailId) || investmentOpen || marketOpen || farmOpen
+        || momentsOpen || worksOpen || fishingOpen || lotteryOpen || tournamentOpen || bountyOpen
+        || combatOpen || Boolean(combatExploration) || catalogOpen || agentManagementOpen
+        || worldManagementOpen || panel !== null || Boolean(selectedActivity);
+    const world = useAgentWorld(anyDialogOpen);
+    const {event: latestTheatreEvent} = useSocialTheatreLatest(feedRefreshToken, anyDialogOpen);
     const openCombat = (actorId: string = world.agentId) => {
         setCombatActor(actorId);
         setPanel(null);
@@ -130,9 +138,7 @@ export default function AgentWorldPage() {
     };
     const [dailySummary, setDailySummary] = useState<{date: string; total: number; actorCounts: Record<string, number>} | null>(null);
     const updateDailySummary = useCallback((value: {date: string; total: number; actorCounts: Record<string, number>}) => setDailySummary(value), []);
-    const [selectedActivity, setSelectedActivity] = useState<AgentActivityData | null>(null);
-    const [panel, setPanel] = useState<'graph' | 'attributes' | null>(null);
-    const relation = useAgentRelation(panel !== null);
+    const relation = useAgentRelation(panel !== null, panel === 'graph' && relationIncludeDeparted);
 
     // 闲暇时预先静默加载弹窗组件 chunk，消除用户点击按钮后的白屏等待与二次跳跃
     useEffect(() => {
@@ -147,7 +153,7 @@ export default function AgentWorldPage() {
         return () => clearTimeout(timer);
     }, []);
 
-    const openDailyTarget = (event: DailyFeedEvent) => {
+    const openDailyTarget = useCallback((event: DailyFeedEvent) => {
         const target = event.target;
         if (!target) return;
         if (target.kind === 'theatre') {
@@ -178,9 +184,12 @@ export default function AgentWorldPage() {
         else if (target.kind === 'investment') setInvestmentOpen(true);
         else if (target.kind === 'fishing') {setFishingTripId(target.id); setFishingOpen(true);}
         else if (target.kind === 'life') setLifeOpen(true);
-    };
+    }, [navigate]);
 
-    const residents = (world.summary?.agents || []).map(agent => ({...agent, todayCount: dailySummary?.actorCounts[agent.id] ?? agent.todayCount}));
+    const residents = useMemo(
+        () => (world.summary?.agents || []).map(agent => ({...agent, todayCount: dailySummary?.actorCounts[agent.id] ?? agent.todayCount})),
+        [world.summary?.agents, dailySummary?.actorCounts],
+    );
 
     const analyticsButton = <button type="button" onClick={() => setAnalyticsActor(world.agentId)} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-orange-200 bg-orange-50 px-4 py-3 text-xs font-semibold text-orange-700 shadow-sm transition-colors hover:border-orange-300 hover:bg-orange-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300"><BarChart3 className="h-4 w-4"/>居民数据分析</button>;
 
@@ -310,7 +319,7 @@ export default function AgentWorldPage() {
 
             <div className="mt-3.5 grid gap-5 lg:mt-5 lg:grid-cols-[minmax(0,1fr)_280px]">
                 <div className="min-w-0">
-                    <DailyFeedTimeline key={feedViewKey} actorId={world.agentId} residents={residents} onOpen={openDailyTarget} onSummary={updateDailySummary} refreshToken={feedRefreshToken}/>
+                    <DailyFeedTimeline key={feedViewKey} actorId={world.agentId} residents={residents} onOpen={openDailyTarget} onSummary={updateDailySummary} refreshToken={feedRefreshToken} paused={anyDialogOpen}/>
                 </div>
 
                 {/* 桌面端常驻侧边栏 (>= lg) */}
@@ -334,6 +343,8 @@ export default function AgentWorldPage() {
                     graph={relation.graph}
                     loading={relation.loading}
                     error={relation.error}
+                    showDeparted={relationIncludeDeparted}
+                    onToggleDeparted={setRelationIncludeDeparted}
                     selectedEdge={relation.selectedEdge}
                     onSelectEdge={relation.setSelectedEdge}
                     onSelectAgent={(agentId) => {

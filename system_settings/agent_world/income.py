@@ -14,10 +14,17 @@ def current_config(at=None):
 
 
 def recompute_balances() -> None:
-    for agent in Agent.objects.all():
-        amount = WorldLedger.objects.filter(agent_id=agent.pk).aggregate(total=Sum('amount'))['total']
-        if amount is not None:
-            Agent.objects.filter(pk=agent.pk).update(money=amount)
+    totals = {
+        row['agent_id']: row['total']
+        for row in WorldLedger.objects.values('agent_id').annotate(total=Sum('amount'))
+        if row['total'] is not None
+    }
+    if not totals:
+        return
+    for agent_id, current_money in Agent.objects.filter(pk__in=totals).values_list('pk', 'money'):
+        amount = totals[agent_id]
+        if current_money != amount:
+            Agent.objects.filter(pk=agent_id).update(money=amount)
 
 
 def ensure_opening(agent) -> None:

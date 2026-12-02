@@ -68,6 +68,18 @@ def _base_resident_ids(owner):
     return actors
 
 
+def active_market_transaction_ids(owner):
+    """Return transaction IDs belonging to still-open market sessions."""
+    return set(
+        MarketTransaction.objects.filter(owner_id=owner, session__status='active')
+        .values_list('pk', flat=True)
+    )
+
+
+def _identity_sort_key(actor, name='', avatar=''):
+    return (actor or '', not bool(name), name or '', not bool(avatar), avatar or '')
+
+
 def load_facts(request, owner, start, end, actor='', *, include_daily=False, timing=None, combat_errors=None, article_archive=None):
     selected_actor = actor  # Identity-discovery loops below also use the name ``actor``.
     facts = Facts()
@@ -81,31 +93,45 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
             facts.residents.setdefault(actor, {'id': actor, 'name': name or '历史居民', 'avatar': avatar, 'departed': True, 'professionName': None})
             if name and facts.residents[actor]['name'] == '历史居民':
                 facts.residents[actor]['name'] = name
+            if avatar and not facts.residents[actor]['avatar']:
+                facts.residents[actor]['avatar'] = avatar
 
     # Identity lookup is independent of the selected date window, so old residents remain selectable.
     for model, key, name in ((AgentFarm, 'id', 'actor_name'), (CookingSkill, 'id', 'actor_name'),
                              (TravelJourney, 'actor_id', None), (Exploration, 'actor_id', 'actor_name'),
                              (FishingTrip, 'actor_id', 'actor_name'), (LotteryTicket, 'actor_id', 'actor_name')):
         fields = [key, name] if name else [key, 'snapshot__agent_name']
-        candidates = model.objects.filter(owner_id=owner)
-        if model is Exploration:
-            # Many explorations share the same resident and name; identity discovery
-            # only needs each pair once, irrespective of the reporting window.
-            candidates = candidates.order_by().values_list(*fields).distinct()
-        else:
-            candidates = candidates.values_list(*fields)
+        candidates = sorted(
+            model.objects.filter(owner_id=owner).order_by().values_list(*fields).distinct(),
+            key=lambda row: _identity_sort_key(row[0], row[1] or ''),
+        )
         for actor, value in candidates:
             remember(actor, value or '')
-    for actor, identity in Moment.objects.filter(owner_id=owner).values_list('actor_id', 'identity'):
-        remember(resident_id(actor), identity.get('name', ''), identity.get('avatar', ''))
+    moment_identities = sorted(
+        Moment.objects.filter(owner_id=owner).order_by().values_list(
+            'actor_id', 'identity__name', 'identity__avatar').distinct(),
+        key=lambda row: _identity_sort_key(row[0], row[1] or '', row[2] or ''),
+    )
+    for actor, name, avatar in moment_identities:
+        remember(resident_id(actor), name or '', avatar or '')
     owned_activities = AgentActivity.objects.filter(metadata__owner_id=owner)
     for model in (MomentComment, MomentLike):
-        for actor, identity in model.objects.filter(moment__owner_id=owner).values_list('actor_id', 'identity'):
-            remember(resident_id(actor), identity.get('name', ''), identity.get('avatar', ''))
-    for actor, snapshot in owned_activities.values_list('agent_id', 'metadata__agentSnapshot').iterator():
-        snapshot = snapshot or {}
-        remember(actor or snapshot.get('id', ''), snapshot.get('name', ''), snapshot.get('avatar', ''))
-    for actor in list(actors):
+        social_identities = sorted(
+            model.objects.filter(moment__owner_id=owner).order_by().values_list(
+                'actor_id', 'identity__name', 'identity__avatar').distinct(),
+            key=lambda row: _identity_sort_key(row[0], row[1] or '', row[2] or ''),
+        )
+        for actor, name, avatar in social_identities:
+            remember(resident_id(actor), name or '', avatar or '')
+    activity_identities = sorted(
+        owned_activities.order_by().values_list(
+            'agent_id', 'metadata__agentSnapshot__id', 'metadata__agentSnapshot__name',
+            'metadata__agentSnapshot__avatar').distinct(),
+        key=lambda row: _identity_sort_key(row[0] or row[1] or '', row[2] or '', row[3] or ''),
+    )
+    for actor, snap_id, name, avatar in activity_identities:
+        remember(actor or snap_id or '', name or '', avatar or '')
+    for actor in sorted(actors):
         remember(actor)
     for agent in Agent.objects.filter(pk__in=actors).select_related('profession').only(
             'id', 'name', 'avatar', 'archived_at', 'profession__name'):
@@ -126,12 +152,20 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
         facts.events.append(Event(key, actor, at, category, peer, peer_name, name, priority=priority))
 
     visible = tuple(get_visible_anthology_queryset(request).values_list('coll_id', flat=True))
-    for actor, name, avatar in Article.objects.filter(coll_id__in=visible, agent_post_author_id__in=actors).values_list(
-            'agent_post_author_id', 'agent_post_creator_name', 'agent_post_creator_avatar'):
-        remember(actor, name, avatar)
+    article_identities = sorted(
+        Article.objects.filter(coll_id__in=visible, agent_post_author_id__in=actors).order_by().values_list(
+            'agent_post_author_id', 'agent_post_creator_name', 'agent_post_creator_avatar').distinct(),
+        key=lambda row: _identity_sort_key(row[0], row[1] or '', row[2] or ''),
+    )
+    for actor, name, avatar in article_identities:
+        remember(actor, name or '', avatar or '')
     for model in (CookingOperation, MarketTransaction, InvestmentTrade):
-        for actor, name in model.objects.filter(owner_id=owner).values_list('actor_id', 'actor_name').distinct():
-            remember(actor, name)
+        op_identities = sorted(
+            model.objects.filter(owner_id=owner).order_by().values_list('actor_id', 'actor_name').distinct(),
+            key=lambda row: _identity_sort_key(row[0], row[1] or ''),
+        )
+        for actor, name in op_identities:
+            remember(actor, name or '')
     relevant_actors = ({selected_actor} & actors) if selected_actor else actors
     if timing is not None:
         timing.mark('residents')
@@ -174,8 +208,8 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
     if timing is not None:
         timing.mark('social')
 
-    # Dedicated world tasks already have business facts. Only custom work is counted here.
-    runs = window(AgentRunRecord.objects.filter(task__task_kind='custom').exclude(status='failed'), 'started_at').only(
+    # Dedicated world tasks already have business facts. Only completed custom work is counted here.
+    runs = window(AgentRunRecord.objects.filter(task__task_kind='custom', status='success'), 'started_at').only(
         'id', 'agent_id', 'agent_runs', 'agent_name', 'started_at')
     for row in runs:
         ids = {row.agent_id} if row.agent_id in actors else set()
@@ -194,15 +228,17 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
         if row.operation.get('kind') == 'harvest': facts.harvests.append(row.farm_id)
         if row.operation.get('kind') == 'collect': facts.collections.append(row.farm_id)
     for model, category in ((CookingOperation, 'cooking'), (MarketTransaction, 'market'), (InvestmentTrade, 'investment')):
-        for row in window(model.objects.filter(owner_id=owner, actor_id__in=relevant_actors)).only(
-                'id', 'actor_id', 'actor_name', 'created_at', 'result'):
+        query = model.objects.filter(owner_id=owner, actor_id__in=relevant_actors)
+        if model is MarketTransaction:
+            query = query.exclude(session__status='active')
+        for row in window(query).only('id', 'actor_id', 'actor_name', 'created_at', 'result'):
             if row.result.get('success') is False or row.result.get('error'):
                 continue
             add(category+':'+row.pk, row.actor_id, row.created_at, category, row.actor_name)
-    for row in window(TravelJourney.objects.filter(owner_id=owner, actor_id__in=relevant_actors), 'departed_at').only(
+    for row in window(TravelJourney.objects.filter(owner_id=owner, actor_id__in=relevant_actors, status='completed'), 'departed_at').only(
             'id', 'actor_id', 'departed_at'):
         add('travel:'+row.pk, row.actor_id, row.departed_at, 'travel')
-    for row in window(FishingTrip.objects.filter(owner_id=owner, actor_id__in=relevant_actors), 'departed_at').only('id', 'actor_id', 'departed_at'):
+    for row in window(FishingTrip.objects.filter(owner_id=owner, actor_id__in=relevant_actors, ended_at__isnull=False), 'departed_at').only('id', 'actor_id', 'departed_at'):
         add('fishing:'+row.pk, row.actor_id, row.departed_at, 'fishing')
     for row in window(LotteryTicket.objects.filter(owner_id=owner, round__owner_id=owner,
                                                     actor_id__in=relevant_actors)).only('purchase_key', 'actor_id', 'created_at'):
@@ -262,6 +298,12 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
     if timing is not None:
         timing.mark('combat_world')
     facts.ledger = list(window(WorldLedger.objects.filter(agent_id__in=relevant_actors).exclude(kind='opening').exclude(amount=0)))
+    active_market_txs = active_market_transaction_ids(owner)
+    if active_market_txs:
+        facts.ledger = [
+            entry for entry in facts.ledger
+            if not (isinstance(entry.snapshot, dict) and entry.snapshot.get('market_transaction_id') in active_market_txs)
+        ]
     from ..market_finance import classify_market_ledger_entries
     classify_market_ledger_entries(facts.ledger, owner)
     from ..investment_finance import settle_investment_entries
@@ -269,6 +311,37 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
     if timing is not None:
         timing.mark('ledger')
     return facts
+
+
+def is_visible_resident(owner, actor_id: str) -> bool:
+    """Short-circuit membership check matching visible_resident_ids(owner)."""
+    if not actor_id:
+        return False
+    if actor_id in _actor_scope(owner):
+        return True
+    for model in (CookingSkill, FishingProfile):
+        if model.objects.filter(pk=actor_id, owner_id=owner).exists():
+            return True
+    if not any(model.objects.filter(pk=actor_id).exclude(owner_id=owner).exists()
+               for model in (LifeProfile, AgentFarm, CookingSkill, InvestmentAccount, CombatProfile, FishingProfile)):
+        if Agent.objects.filter(pk=actor_id).exists():
+            return True
+    for model in (CookingOperation, InvestmentTrade, MarketTransaction, Exploration, CombatFact, FishingTrip, LotteryTicket):
+        if model.objects.filter(owner_id=owner, actor_id=actor_id).exists():
+            return True
+    prefixed = 'agent-id:' + actor_id
+    if Moment.objects.filter(owner_id=owner, actor_id=prefixed).exists():
+        return True
+    for model in (MomentComment, MomentLike):
+        if model.objects.filter(moment__owner_id=owner, actor_id=prefixed).exists():
+            return True
+    activities = AgentActivity.objects.filter(metadata__owner_id=owner)
+    if activities.filter(agent_id=actor_id).exists():
+        return True
+    return activities.filter(
+        Q(agent_id__isnull=True) | Q(agent_id=''),
+        metadata__agentSnapshot__id=actor_id,
+    ).exists()
 
 
 def visible_resident_ids(owner):

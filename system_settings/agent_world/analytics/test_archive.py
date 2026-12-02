@@ -147,7 +147,7 @@ class DailyReportTests(TransactionTestCase):
         other = Agent.objects.create(name='其他居民')
         LifeProfile.objects.create(pk=other.pk, owner_id='admin')
         trip = FishingTrip.objects.create(pk='trip', owner_id='admin', actor_id=other.pk, actor_name=other.name,
-                                         life_item_id='trip', departed_at=self.at)
+                                         life_item_id='trip', departed_at=self.at, ended_at=self.at)
         FishingEvent.objects.create(pk='event', trip=trip, sequence=1, kind='cast', created_at=self.at, data=[])
         self.client.get(self.url, self.params)
         with patch('system_logs.capture.capture'):
@@ -340,6 +340,119 @@ class DailyReportTests(TransactionTestCase):
             self.assertEqual(expected['overview']['received'], received)
             if start != end:
                 self.assertEqual([d['behaviors'] for d in expected['daily']], [1, 0])
+
+    def test_market_listing_quantity_and_in_progress_activities_do_not_invalidate_history(self):
+        from ..market_models import MarketListing, MarketSession, MarketTransaction
+        from ..fishing.models import FishingEvent, FishingTrip
+        from ..travel_models import TravelJourney
+        from .archive import enqueue
+
+        self.client.get(self.url, self.params)
+        self.drain()
+        enqueue('other', [self.first])
+        ResidentAnalyticsWork.objects.filter(owner_id='other').update(dirty=False, verified_digest='other-ready')
+        first_work = ResidentAnalyticsWork.objects.get(pk=identity('admin', self.first))
+        last_work = ResidentAnalyticsWork.objects.get(pk=identity('admin', self.last))
+        self.assertFalse(first_work.dirty)
+        self.assertFalse(last_work.dirty)
+
+        # MarketListing quantity/lot changes on buy or withdraw must not dirty or clear proofs.
+        listing = MarketListing.objects.create(
+            pk='listing-1', owner_id='admin', seller_id=self.agent.pk, seller_name=self.agent.name,
+            item={'name': '萝卜', 'quantity': 3, 'source': {'sku': 'crop.radish', 'lots': [{'q': 3}]}},
+            initial_quantity=3, remaining_quantity=3, unit_price=Decimal('5.00'),
+        )
+        MarketListing.objects.filter(pk=listing.pk).update(
+            remaining_quantity=0, status='sold',
+            item={'name': '萝卜', 'quantity': 0, 'source': {'sku': 'crop.radish', 'lots': []}},
+        )
+        self.assertFalse(ResidentAnalyticsWork.objects.filter(owner_id='admin', dirty=True).exists())
+        self.assertEqual(ResidentAnalyticsWork.objects.get(pk=first_work.pk).verified_digest, first_work.verified_digest)
+        self.assertEqual(ResidentAnalyticsWork.objects.get(pk=last_work.pk).verified_digest, last_work.verified_digest)
+
+        # In-progress market session, transactions, market ledger, fishing, travel and work progress stay silent.
+        session = MarketSession.objects.create(
+            pk='sess-1', owner_id='admin', actor_id=self.agent.pk, actor_name=self.agent.name,
+            status='active', created_at=self.at + timedelta(days=1), expires_at=self.at + timedelta(days=1, minutes=5),
+        )
+        WorldLedger.objects.create(
+            pk='market:tx-1:' + self.agent.pk, agent_id=self.agent.pk, agent_name=self.agent.name,
+            kind='market', amount=Decimal('8.00'), created_at=self.at + timedelta(days=1),
+            snapshot={'market_transaction_id': 'tx-1'},
+        )
+        MarketTransaction.objects.create(
+            pk='tx-1', owner_id='admin', session=session, actor_id=self.agent.pk, actor_name=self.agent.name,
+            operation={'kind': 'sell'}, result={'success': True, 'name': '萝卜'}, created_at=self.at + timedelta(days=1),
+        )
+        trip = FishingTrip.objects.create(
+            id='trip-live', life_item_id='trip-live', owner_id='admin', actor_id=self.agent.pk,
+            actor_name=self.agent.name, status='active', departed_at=self.at + timedelta(days=1),
+        )
+        FishingEvent.objects.create(
+            id='trip-live:1', trip=trip, sequence=1, kind='cast',
+            data={'outcome': {'kind': 'empty'}}, created_at=self.at + timedelta(days=1),
+        )
+        TravelJourney.objects.create(
+            pk='travel-live', owner_id='admin', actor_id=self.agent.pk, status='active',
+            departed_at=self.at + timedelta(days=1),
+        )
+        activity = AgentActivity.objects.create(
+            event_key='work-live', activity_type='work', action='work', title='干活',
+            status='running', agent=self.agent, occurred_at=self.at + timedelta(days=1),
+            metadata={'owner_id': 'admin'},
+        )
+        ResidentAnalyticsWork.objects.filter(owner_id='admin').update(dirty=False)
+        AgentActivity.objects.filter(pk=activity.pk).update(current_action='第二步', status='success')
+        self.assertFalse(ResidentAnalyticsWork.objects.filter(owner_id='admin', dirty=True).exists())
+        self.assertEqual(ResidentAnalyticsWork.objects.get(pk=last_work.pk).verified_digest, last_work.verified_digest)
+
+        # Closing the market session only softly dirties that session's day and preserves historical days and proofs.
+        MarketSession.objects.filter(pk=session.pk).update(status='closed', ended_at=self.at + timedelta(days=1, minutes=2))
+        self.assertFalse(ResidentAnalyticsWork.objects.get(pk=first_work.pk).dirty)
+        updated_last = ResidentAnalyticsWork.objects.get(pk=last_work.pk)
+        self.assertTrue(updated_last.dirty)
+        self.assertEqual(updated_last.verified_digest, last_work.verified_digest)
+        self.assertEqual(self.client.get(self.url, self.params).status_code, 200)
+
+        # Changing listing SKU only revokes its own owner, not other owners.
+        MarketListing.objects.filter(pk=listing.pk).update(
+            item={'name': '萝卜', 'quantity': 0, 'source': {'sku': 'other.sku', 'lots': []}},
+        )
+        self.assertEqual(ResidentAnalyticsWork.objects.get(pk=first_work.pk).verified_digest, '')
+        self.assertEqual(ResidentAnalyticsWork.objects.get(owner_id='other').verified_digest, 'other-ready')
+
+    def test_worker_prioritizes_unverified_newest_days_and_uses_ten_minute_refresh(self):
+        from user.models import UserProfile
+        from .archive import REFRESH_INTERVAL, enqueue
+
+        UserProfile.objects.update_or_create(user=self.user, defaults={'userid': 'admin'})
+        old_day = self.first - timedelta(days=40)
+        enqueue('admin', [old_day, self.first, self.last])
+        now = timezone.now()
+        # Simulate an older day with an earlier `after` timestamp and a newer unverified day.
+        ResidentAnalyticsWork.objects.filter(pk=identity('admin', old_day)).update(
+            dirty=True, verified_digest='stale', after=now - timedelta(hours=2),
+        )
+        ResidentAnalyticsWork.objects.filter(pk=identity('admin', self.first)).update(
+            dirty=True, verified_digest='', after=now - timedelta(minutes=1),
+        )
+        ResidentAnalyticsWork.objects.filter(pk=identity('admin', self.last)).update(
+            dirty=True, verified_digest='', after=now,
+        )
+        self.assertTrue(process_one())
+        newest = ResidentAnalyticsWork.objects.get(pk=identity('admin', self.last))
+        self.assertFalse(newest.dirty)
+        self.assertTrue(newest.verified_digest)
+        self.assertGreaterEqual(newest.after, now + REFRESH_INTERVAL - timedelta(seconds=10))
+        # Second run processes the remaining unverified day before the stale older day.
+        self.assertTrue(process_one())
+        self.assertFalse(ResidentAnalyticsWork.objects.get(pk=identity('admin', self.first)).dirty)
+        self.assertTrue(ResidentAnalyticsWork.objects.get(pk=identity('admin', old_day)).dirty)
+        # A hard permission revocation releases the 10-minute cooldown immediately.
+        Anthology.objects.filter(pk=self.collection.pk).update(permission='private')
+        revoked = ResidentAnalyticsWork.objects.get(pk=identity('admin', self.last))
+        self.assertEqual(revoked.verified_digest, '')
+        self.assertLessEqual(revoked.after, timezone.now() + timedelta(seconds=1))
 
 
 class HistoryQueueTests(TransactionTestCase):

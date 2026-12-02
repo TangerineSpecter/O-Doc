@@ -8,9 +8,16 @@ import {Select} from '../common/Select';
 import {fishingSpots, fishingSpotOptions} from './spotVisuals';
 
 const modeLabels = {idle: '静候出发', preparing: '岸边准备', fishing: '正在垂钓', duel: '鱼王拉锯', paused: '等待继续', returned: '本次已返程'};
-export function FishingScene({trips, enabled}: {trips: FishingTrip[]; enabled: boolean}) {
+export function FishingScene({trips, enabled, spot: controlledSpot, onSpotChange}: {
+    trips: FishingTrip[];
+    enabled: boolean;
+    spot?: FishingSpot;
+    onSpotChange?: (spot: FishingSpot) => void;
+}) {
     const [observation, setObservation] = useState<{trip?: FishingTrip; released: Set<string>}>(() => ({trip: trips[0], released: new Set()}));
-    const [spot, setSpot] = useState<FishingSpot>('pond');
+    const [uncontrolledSpot, setUncontrolledSpot] = useState<FishingSpot>('pond');
+    const spot = controlledSpot ?? uncontrolledSpot;
+    const setSpot = onSpotChange ?? setUncontrolledSpot;
     const available = trips.filter(item => !observation.released.has(item.id));
     // 保留观察快照，活动列表移除或历史翻页均不能改变画布的生命周期。
     const trip = observation.trip || available[0];

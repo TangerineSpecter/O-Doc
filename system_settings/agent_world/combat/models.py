@@ -41,6 +41,11 @@ class CombatProfile(LifeTimedModel):
     loot_progress = models.JSONField(default=dict)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        indexes = [
+            models.Index(fields=['rest_until'], name='combat_profile_rest_until'),
+        ]
+
 
 class EquipmentInstance(LifeTimedModel):
     id = models.CharField(primary_key=True, max_length=64, default=identity)
@@ -90,6 +95,9 @@ class Exploration(LifeTimedModel):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['actor_id'], condition=models.Q(status__in=['preparing', 'active', 'paused', 'settling']), name='combat_single_open_actor')]
+        indexes = [
+            models.Index(fields=['owner_id', 'status', 'updated_at'], name='combat_exp_owner_stat_upd'),
+        ]
 
 
 class CombatEncounter(LifeTimedModel):
@@ -121,6 +129,9 @@ class CombatFact(LifeTimedModel):
     class Meta:
         constraints = [models.UniqueConstraint(fields=['actor_id', 'sequence'], name='combat_actor_fact_sequence')]
         ordering = ['sequence']
+        indexes = [
+            models.Index(fields=['owner_id', 'actor_id', 'kind'], name='combat_fact_owner_act_kind'),
+        ]
 
 
 class CombatIntegrity(models.Model):

@@ -24,7 +24,7 @@ export default function TravelJourneyDialog({journeyId, onClose, onChanged}: {
     }, [journeyId, revision]);
 
     if (journey) {
-        return <TravelDetailDialog journey={journey} onClose={onClose} onChanged={onChanged}/>;
+        return <TravelDetailDialog journey={journey} skipInitialFetch onClose={onClose} onChanged={onChanged}/>;
     }
     return <WorldDialog title="旅行详情" onClose={onClose} manageFocus={false}>
         {error ? <div className="space-y-3 py-8 text-center">

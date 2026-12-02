@@ -5,7 +5,7 @@ from time import monotonic
 from types import SimpleNamespace
 
 from django.db import close_old_connections, connection, transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Case, Exists, IntegerField, OuterRef, Value, When
 from django.utils import timezone
 from user.models import UserProfile
 from ..life_time import local_time
@@ -17,6 +17,7 @@ from .fishing_statistics import InvalidFishingStatisticsSource
 from .models import ResidentAnalyticsWork
 
 logger = logging.getLogger(__name__)
+SEED_INTERVAL_SECONDS = 600
 
 
 def seed(earliest=None):
@@ -32,7 +33,11 @@ def seed(earliest=None):
 def process_one():
     with transaction.atomic():
         work = (ResidentAnalyticsWork.objects.select_for_update(skip_locked=True)
-                .filter(dirty=True, after__lte=timezone.now()).order_by('after', '-day', 'pk').first())
+                .filter(dirty=True, after__lte=timezone.now())
+                .order_by(
+                    Case(When(verified_digest='', then=Value(0)), default=Value(1), output_field=IntegerField()),
+                    '-day', 'after', 'pk',
+                ).first())
         if not work:
             return False
         # Expiring claim allows another server process to resume a crashed build.
@@ -79,7 +84,7 @@ def run_loop(stop):
                     earliest = history_start(today)
                     checked_day = today
                 seed(earliest)
-                next_seed = monotonic() + 300
+                next_seed = monotonic() + SEED_INTERVAL_SECONDS
             stop.wait(0.05 if process_one() else 2)
     finally:
         close_old_connections()

@@ -43,12 +43,15 @@ class MarketListView(APIView):
 
     def get(self, request):
         owner = get_current_user_identifier(request)
-        with farm_gate():
-            cleanup()
-            try:
-                result = {'listings':listings,'transactions':history,'sessions':sessions}[self.kind](owner, request.query_params)
-            except ValueError as exc:
-                return valid_result(str(exc), status=400)
+        if self.kind == 'sessions':
+            from .market_models import MarketSession
+            if MarketSession.objects.filter(status='active').exists():
+                with farm_gate():
+                    cleanup()
+        try:
+            result = {'listings':listings,'transactions':history,'sessions':sessions}[self.kind](owner, request.query_params)
+        except ValueError as exc:
+            return valid_result(str(exc), status=400)
         return success_result(result)
 
 

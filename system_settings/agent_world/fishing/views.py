@@ -49,14 +49,31 @@ class FishingView(APIView):
             if identity:
                 row = rows.filter(pk=identity).first()
                 return success_result(trip_data(row, detail=True, event_page=number)) if row else valid_result('出钓不存在', status=404)
-            active = rows.filter(ended_at__isnull=True)
-            history = rows.filter(ended_at__isnull=False)
+            active = list(rows.filter(ended_at__isnull=True).defer('rules'))
+            history_qs = rows.filter(ended_at__isnull=False)
+            total_history = history_qs.count()
+            history = list(history_qs.defer('rules')[(number-1)*20:number*20])
+            trip_ids = [t.pk for t in active] + [t.pk for t in history]
+            event_summaries = {pk: ([], 0) for pk in trip_ids}
+            if trip_ids:
+                from .models import FishingEvent
+                for tid, data in FishingEvent.objects.filter(trip_id__in=trip_ids).values_list('trip_id', 'data'):
+                    caught_list, exp_sum = event_summaries[tid]
+                    if isinstance(data, dict):
+                        if data.get('catch') is not None:
+                            caught_list.append(data['catch'])
+                        exp_sum += data.get('experience', 0)
+                        event_summaries[tid] = (caught_list, exp_sum)
             from system_settings.models import Agent
-            actors = Agent.objects.filter(pk__in=LifeProfile.objects.filter(owner_id=owner).values('pk'), archived_at__isnull=True)
+            from .models import FishingProfile
+            actors = list(Agent.objects.filter(pk__in=LifeProfile.objects.filter(owner_id=owner).values('pk'), archived_at__isnull=True).only('id', 'name'))
+            actor_ids = [a.pk for a in actors]
+            rules = current(owner)
+            profiles = {p.pk: p for p in FishingProfile.objects.filter(pk__in=actor_ids, owner_id=owner)}
             return success_result({'enabled': bool(config and config.enabled),
-                'active': [trip_data(row) for row in active],
-                'items': [trip_data(row) for row in history[(number-1)*20:number*20]], 'total': history.count(), 'page': number,
-                'residents': [{'id': a.pk, 'name': a.name, **summary(owner, a.pk)} for a in actors]})
+                'active': [trip_data(row, event_summary=event_summaries[row.pk]) for row in active],
+                'items': [trip_data(row, event_summary=event_summaries[row.pk]) for row in history], 'total': total_history, 'page': number,
+                'residents': [{'id': a.pk, 'name': a.name, **summary(owner, a.pk, rules=rules, profile=profiles.get(a.pk), profile_loaded=True)} for a in actors]})
         except ValueError as exc:
             return valid_result(str(exc), status=400)
 

@@ -16,12 +16,13 @@ import TravelSourcesCard from './TravelSourcesCard';
 
 interface TravelDetailDialogProps {
     journey: TravelJourney;
+    skipInitialFetch?: boolean;
     onClose: () => void;
     onChanged: () => void;
 }
 
-export default function TravelDetailDialog({journey: initial, onClose, onChanged}: TravelDetailDialogProps) {
-    const {journey, error, act: updateTravel} = useTravelDetail(initial);
+export default function TravelDetailDialog({journey: initial, skipInitialFetch = false, onClose, onChanged}: TravelDetailDialogProps) {
+    const {journey, error, act: updateTravel} = useTravelDetail(initial, skipInitialFetch);
     const [busy, setBusy] = useState(false);
     const [picker, setPicker] = useState(false);
     const [confirmation, setConfirmation] = useState<'end' | 'regenerate_image' | null>(null);

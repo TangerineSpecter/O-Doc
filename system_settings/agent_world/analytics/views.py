@@ -13,7 +13,7 @@ from ..life_time import SHANGHAI, storage_time
 from ..ledger_details import ledger_details
 from ..models import WorldLedger
 from ..serializers import LedgerSerializer
-from .queries import load_facts, visible_resident_ids
+from .queries import active_market_transaction_ids, is_visible_resident, load_facts
 from .service import aggregate
 from .combat_statistics import load_combat_statistics
 from .combat_daily import pending_daily_parties
@@ -151,7 +151,7 @@ class AnalyticsLedgerView(APIView):
             return valid_result('收支明细筛选无效', params.errors, status=400)
         values = params.validated_data
         owner = get_current_user_identifier(request)
-        if values['actor_id'] not in visible_resident_ids(owner):
+        if not is_visible_resident(owner, values['actor_id']):
             raise PermissionDenied('无法查看该居民的数据。')
 
         start = storage_time(datetime.combine(values['start_date'], time.min, SHANGHAI))
@@ -163,6 +163,7 @@ class AnalyticsLedgerView(APIView):
         ).exclude(kind='opening').exclude(amount=0).exclude(kind='investment', snapshot__side='buy')
         visible_count, entries, cursor = 0, [], None
         scan_size = 100
+        active_market_txs = active_market_transaction_ids(owner)
         from ..market_finance import classify_market_ledger_entries
         from ..investment_finance import settle_investment_entries
         while len(entries) <= page_size:
@@ -174,8 +175,15 @@ class AnalyticsLedgerView(APIView):
             if not batch:
                 break
             cursor = (batch[-1].created_at, batch[-1].pk)
-            classify_market_ledger_entries(batch, owner)
-            settled = settle_investment_entries(batch, owner)
+            if active_market_txs:
+                filtered = [
+                    entry for entry in batch
+                    if not (isinstance(entry.snapshot, dict) and entry.snapshot.get('market_transaction_id') in active_market_txs)
+                ]
+            else:
+                filtered = batch
+            classify_market_ledger_entries(filtered, owner)
+            settled = settle_investment_entries(filtered, owner)
             for entry in settled:
                 if visible_count >= offset:
                     entries.append(entry)

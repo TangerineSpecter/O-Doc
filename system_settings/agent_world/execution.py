@@ -30,24 +30,57 @@ def stamina(agent, now=None) -> Decimal:
 
 
 def resident_stamina(agents: Iterable[Agent], now=None) -> dict[str, Decimal]:
-    """按居民批量回放同一时刻的余额，每次只读取一份恢复规则。"""
+    """按居民批量回放同一时刻的余额；倒序查至最近一次回满 100 点处截断，数学等价于全历史重放。"""
     from .stamina_settings import history, recovered_between
 
     now = now or timezone.now()
-    previous = {agent.pk: agent.created_at for agent in agents}
-    if not previous:
+    created_map = {agent.pk: agent.created_at for agent in agents}
+    if not created_map:
         return {}
-    balances = dict.fromkeys(previous, ENERGY_MAX)
     recovery_history = history()
-    actions = WorldAction.objects.filter(
-        actor_id__in=balances, status='success', consumed_at__lte=now,
-    ).order_by('actor_id', 'consumed_at', 'pk').values_list('actor_id', 'consumed_at', 'energy_cost')
-    for actor, consumed, cost in actions.iterator():
-        recovered = recovered_between(previous[actor], consumed, recovery_history)
-        balances[actor] = max(Decimal('0'), min(ENERGY_MAX, balances[actor] + recovered) - cost)
-        previous[actor] = max(previous[actor], consumed)
-    return {actor: min(ENERGY_MAX, balance + recovered_between(previous[actor], now, recovery_history))
-            for actor, balance in balances.items()}
+    result = {}
+    chunk_size = 200
+    for actor, created_at in created_map.items():
+        base_query = WorldAction.objects.filter(
+            actor_id=actor, status='success', consumed_at__lte=now,
+        ).order_by('-consumed_at', '-pk').values_list('consumed_at', 'energy_cost')
+        offset = 0
+        tail = []
+        truncated = False
+        while True:
+            batch = list(base_query[offset:offset + chunk_size])
+            if not batch:
+                break
+            for consumed, cost in batch:
+                if not tail:
+                    if consumed >= created_at and recovered_between(consumed, now, recovery_history) >= ENERGY_MAX:
+                        result[actor] = ENERGY_MAX
+                        truncated = True
+                        break
+                    tail.append((consumed, cost))
+                    continue
+                newer_t = tail[-1][0]
+                if consumed >= created_at and recovered_between(consumed, newer_t, recovery_history) >= ENERGY_MAX:
+                    truncated = True
+                    break
+                tail.append((consumed, cost))
+            if truncated or len(batch) < chunk_size:
+                break
+            offset += chunk_size
+        if actor in result:
+            continue
+        if not tail:
+            result[actor] = ENERGY_MAX
+            continue
+        events = list(reversed(tail))
+        balance = ENERGY_MAX
+        prev = events[0][0] if truncated else created_at
+        for consumed, cost in events:
+            recovered = recovered_between(prev, consumed, recovery_history)
+            balance = max(Decimal('0'), min(ENERGY_MAX, balance + recovered) - cost)
+            prev = max(prev, consumed)
+        result[actor] = min(ENERGY_MAX, balance + recovered_between(prev, now, recovery_history))
+    return result
 
 
 @contextmanager

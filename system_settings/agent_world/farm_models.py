@@ -39,3 +39,6 @@ class FarmOperation(models.Model):
     class Meta:
         app_label = 'system_settings'
         ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['farm', 'created_at'], name='farm_op_farm_created'),
+        ]

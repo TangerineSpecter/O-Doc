@@ -7,11 +7,14 @@ from .service import inventory
 from ..life_time import local_time
 
 
-def summary(owner: str, actor: str) -> dict:
-    rules = current(owner)
-    profile = FishingProfile.objects.filter(pk=actor, owner_id=owner).first()
+def summary(owner: str, actor: str, *, rules=None, profile=None, profile_loaded: bool = False, stock=None) -> dict:
+    if rules is None:
+        rules = current(owner)
+    if not profile_loaded:
+        profile = FishingProfile.objects.filter(pk=actor, owner_id=owner).first()
     level, progress, needed = level_for(profile.experience if profile else 0, rules['max_level'])
-    stock = inventory(owner, actor)
+    if stock is None:
+        stock = inventory(owner, actor)
     recent = FishingEvent.objects.filter(trip__owner_id=owner, trip__actor_id=actor,
         data__catch__isnull=False).order_by('-created_at')[:3]
     return {'level': level, 'experience': profile.experience if profile else 0,
@@ -23,7 +26,9 @@ def summary(owner: str, actor: str) -> dict:
 
 
 def discovery(owner: str, actor: str = '') -> dict:
-    rows = FishingEvent.objects.filter(trip__owner_id=owner, data__catch__isnull=False)
+    rows = FishingEvent.objects.filter(trip__owner_id=owner, data__catch__isnull=False).select_related('trip').only(
+        'id', 'data', 'created_at', 'trip__actor_name',
+    )
     if actor:
         rows = rows.filter(trip__actor_id=actor)
     result = {}
@@ -37,18 +42,25 @@ def discovery(owner: str, actor: str = '') -> dict:
     return result
 
 
-def trip_data(trip: FishingTrip, *, detail: bool = False, event_page: int = 1) -> dict:
+def trip_data(trip: FishingTrip, *, detail: bool = False, event_page: int = 1,
+              event_summary: tuple[list, int] | None = None, is_authorized: bool | None = None) -> dict:
     from .service import authorized
-    caught = [row.data['catch'] for row in trip.events.filter(data__catch__isnull=False)]
+    if event_summary is not None:
+        caught, exp = event_summary
+    else:
+        rows = list(trip.events.values_list('data', flat=True))
+        caught = [d['catch'] for d in rows if isinstance(d, dict) and d.get('catch') is not None]
+        exp = sum(d.get('experience', 0) for d in rows if isinstance(d, dict))
     names = Counter(c['name'] for c in caught)
     state = trip.state
+    auth_flag = False if trip.ended_at else (is_authorized if is_authorized is not None else authorized(trip))
     result = {'id': trip.pk, 'actor_id': trip.actor_id, 'actor_name': trip.actor_name,
         'status': trip.status, 'plan': state['plan'], 'casts': state['casts'],
         'carried': [{'name': p['name'], 'quantity': p['quantity'], 'sku': p['source']['sku']} for p in state['carried']],
         'duel': state.get('duel'), 'error': state.get('error', ''), 'reason': state.get('reason', ''),
         'catches': [{'name': name, 'quantity': n} for name, n in names.items()],
-        'experience': sum(e.data.get('experience', 0) for e in trip.events.all()),
-        'authorized': authorized(trip) if not trip.ended_at else False,
+        'experience': exp,
+        'authorized': auth_flag,
         'departed_at': local_time(trip.departed_at).isoformat() if trip.departed_at else None,
         'deadline': local_time(trip.deadline).isoformat() if trip.deadline else None,
         'created_at': local_time(trip.created_at).isoformat(),

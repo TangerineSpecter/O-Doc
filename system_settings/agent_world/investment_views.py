@@ -7,7 +7,6 @@ from utils.drf_utils import get_current_user_identifier
 from utils.response_utils import success_result, valid_result
 from .investment_models import InvestmentAccount
 from .investment_queries import account_overview, positions, records, page
-from .farm_gate import farm_gate
 
 
 logger = logging.getLogger(__name__)
@@ -30,21 +29,20 @@ class InvestmentView(APIView):
             accounts = [{'id': pk, 'name': name, 'position_count': len(holdings)} for pk, name, holdings in rows]
             return self.timed_response(request, accounts, started, started, time.perf_counter())
 
-        with farm_gate():
-            acquired = time.perf_counter()
-            account=InvestmentAccount.objects.filter(pk=actor,owner_id=owner).first()
-            if not account:return valid_result('当前账号没有该投资账户',status=404)
-            try:
-                if self.kind=='overview':result=account_overview(account)
-                elif self.kind=='positions':result=page(positions(account),request.query_params.get('page',1))
-                elif self.kind=='detail':
-                    code=request.query_params.get('code','')
-                    position=next((p for p in positions(account) if p['code']==code),None)
-                    if not position:return valid_result('该股票不在持仓中',status=404)
-                    result={'position':position,'analysis':None}
-                else:result=records(owner,actor,self.kind,request.query_params.get('page',1))
-            except (ValueError,TypeError):return valid_result('请求参数无效',status=400)
-            queried = time.perf_counter()
+        acquired = started
+        account = InvestmentAccount.objects.defer('trade_keys').filter(pk=actor, owner_id=owner).first()
+        if not account:return valid_result('当前账号没有该投资账户',status=404)
+        try:
+            if self.kind=='overview':result=account_overview(account)
+            elif self.kind=='positions':result=page(positions(account),request.query_params.get('page',1))
+            elif self.kind=='detail':
+                code=request.query_params.get('code','')
+                position=next((p for p in positions(account) if p['code']==code),None)
+                if not position:return valid_result('该股票不在持仓中',status=404)
+                result={'position':position,'analysis':None}
+            else:result=records(owner,actor,self.kind,request.query_params.get('page',1))
+        except (ValueError,TypeError):return valid_result('请求参数无效',status=400)
+        queried = time.perf_counter()
         if self.kind == 'detail':
             # Only a deliberate single-position detail request computes indicators.
             # Do not hold the shared business/sync lock while querying BaoStock.

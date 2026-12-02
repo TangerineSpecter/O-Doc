@@ -56,6 +56,10 @@ class TravelJourney(models.Model):
     class Meta:
         app_label = 'system_settings'
         ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['owner_id', 'status'], name='travel_owner_status'),
+            models.Index(fields=['owner_id', 'departed_at'], name='travel_owner_departed'),
+        ]
 
 
 class TravelNode(models.Model):
@@ -90,6 +94,9 @@ class AgentInventoryItem(models.Model):
 
     class Meta:
         app_label = 'system_settings'
+        indexes = [
+            models.Index(fields=['owner_id', 'actor_id'], name='inventory_owner_actor'),
+        ]
         constraints = [models.CheckConstraint(condition=models.Q(quantity__gt=0), name='inventory_quantity_positive'),
             models.CheckConstraint(condition=models.Q(value__gte=0), name='inventory_value_nonnegative')]
 

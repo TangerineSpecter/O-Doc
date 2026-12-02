@@ -11,7 +11,7 @@ export function shanghaiDay(value = new Date()) {
     return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
-export function useDailyFeed(actorId: string, category: DailyFeedCategory, pageSize = 20, includeDecisions = false) {
+export function useDailyFeed(actorId: string, category: DailyFeedCategory, pageSize = 20, includeDecisions = false, paused = false) {
     const [items, setItems] = useState<DailyFeedEvent[]>([]);
     const [result, setResult] = useState<DailyFeedResult | null>(null);
     const [loading, setLoading] = useState(true);
@@ -22,6 +22,7 @@ export function useDailyFeed(actorId: string, category: DailyFeedCategory, pageS
     const active = useRef<AbortController | null>(null);
     const pagingRequest = useRef<AbortController | null>(null);
     const currentQuery = useRef('');
+    const wasPausedRef = useRef(paused);
 
     const reload = useCallback(() => {
         currentQuery.current = '';
@@ -93,11 +94,16 @@ export function useDailyFeed(actorId: string, category: DailyFeedCategory, pageS
     }, [actorId, category, includeDecisions, loading, loadingMore, pageSize, result]);
 
     useEffect(() => {
+        if (wasPausedRef.current && !paused && !loadingMore && !document.hidden) {
+            refresh();
+        }
+        wasPausedRef.current = paused;
+        if (paused) return undefined;
         const timer = window.setInterval(() => {
             if (!loadingMore && !document.hidden) refresh();
         }, 30000);
         return () => window.clearInterval(timer);
-    }, [loadingMore, refresh]);
+    }, [loadingMore, paused, refresh]);
 
     useEffect(() => () => active.current?.abort(), []);
 

@@ -26,9 +26,8 @@ class CookingRecipesView(APIView):
     def get(self, request):
         owner = get_current_user_identifier(request)
         actor_id = request.GET.get('agent_id') or request.GET.get('agentId')
-        with farm_gate():
-            agent = actor_for(owner, actor_id) if actor_id else None
-            return success_result({'recipes': recipes(owner, agent), 'skill': overview(owner, actor_id) if agent else None, 'ingredient_options': [{'sku': sku, 'name': name} for sku, name in INGREDIENTS.items()]})
+        agent = actor_for(owner, actor_id) if actor_id else None
+        return success_result({'recipes': recipes(owner, agent), 'skill': overview(owner, actor_id) if agent else None, 'ingredient_options': [{'sku': sku, 'name': name} for sku, name in INGREDIENTS.items()]})
 
 
 class CookingRecipeView(APIView):

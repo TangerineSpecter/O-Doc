@@ -53,6 +53,9 @@ class FishingTrip(LifeTimedModel):
     class Meta:
         app_label = 'system_settings'
         constraints = [models.UniqueConstraint(fields=['actor_id'], condition=models.Q(ended_at__isnull=True), name='fishing_actor_one_open')]
+        indexes = [
+            models.Index(fields=['owner_id', 'departed_at'], name='fishing_trip_owner_depart'),
+        ]
 
 
 class FishingEvent(LifeTimedModel):
@@ -67,6 +70,9 @@ class FishingEvent(LifeTimedModel):
         app_label = 'system_settings'
         ordering = ['sequence']
         constraints = [models.UniqueConstraint(fields=['trip','sequence'], name='fishing_event_sequence')]
+        indexes = [
+            models.Index(fields=['trip', 'created_at'], name='fishing_event_trip_created'),
+        ]
 
 
 class FishingIntegrity(LifeTimedModel):

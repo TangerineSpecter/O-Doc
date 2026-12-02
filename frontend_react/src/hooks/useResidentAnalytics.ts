@@ -8,27 +8,51 @@ export function useResidentAnalytics(filters: AnalyticsFilters, refresh: number,
     const key = JSON.stringify([start_date, end_date, actor_id, refresh, valid]);
     const [result, setResult] = useState<{key: string; data: ResidentAnalytics | null; error: string; progress?: string} | null>(null);
     useEffect(() => {
-        const controller = new AbortController();
-        let timer: ReturnType<typeof setTimeout>;
+        let controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let disposed = false;
+        let pending = true;
         const fetchReport = () => {
-            getResidentAnalytics({start_date, end_date, actor_id}, controller.signal).then(data => {
-                if (controller.signal.aborted) return;
+            if (disposed || document.hidden) return;
+            controller.abort();
+            controller = new AbortController();
+            const signal = controller.signal;
+            getResidentAnalytics({start_date, end_date, actor_id}, signal).then(data => {
+                if (disposed || signal.aborted) return;
                 if ('archivePending' in data) {
+                    pending = true;
                     setResult({key, data: null, error: '', progress: `后台已整理 ${data.readyDays} / ${data.totalDays} 天，完成后自动显示`});
                     timer = setTimeout(fetchReport, 3000);
                 } else {
+                    pending = false;
                     setResult({key, data, error: ''});
                 }
             }).catch((error: unknown) => {
                 const response = axios.isAxiosError<ResidentAnalyticsSourceError>(error) ? error.response : undefined;
                 const message = response?.status === 409
                     ? response.data.msg : '居民数据加载失败，请刷新重试';
-                if (!controller.signal.aborted) setResult({key, data: null, error: message});
+                if (!disposed && !signal.aborted) {
+                    pending = false;
+                    setResult({key, data: null, error: message});
+                }
             });
-        }
+        };
+        const onVisibility = () => {
+            clearTimeout(timer);
+            if (document.hidden) controller.abort();
+            else if (valid && pending) fetchReport();
+        };
         setResult(null);
-        if (valid) fetchReport();
-        return () => { controller.abort(); clearTimeout(timer); };
+        if (valid) {
+            document.addEventListener('visibilitychange', onVisibility);
+            fetchReport();
+        }
+        return () => {
+            disposed = true;
+            document.removeEventListener('visibilitychange', onVisibility);
+            controller.abort();
+            clearTimeout(timer);
+        };
     }, [start_date, end_date, actor_id, key, valid]);
     // A new filter key immediately hides the old data, even before the effect cancels its request.
     const current = valid && result?.key === key;

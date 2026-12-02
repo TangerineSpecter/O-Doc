@@ -1,15 +1,32 @@
 """从场次事实投影活动，不为检索失败复制居民动态或讨论记录。"""
+from django.db import connection
+from django.db.models import Func, IntegerField
+from django.db.models.expressions import RawSQL
 from .life_time import local_time
 from .social_models import SocialTheatreEvent
 
 
 def theatre_feed(owner: str, start, end) -> list[dict]:
-    rows = SocialTheatreEvent.objects.filter(owner_id=owner, updated_at__gte=start,
-                                           updated_at__lt=end).exclude(status='deleted').order_by('updated_at', 'pk')
+    if connection.vendor == 'postgresql':
+        message_count_expr = RawSQL(
+            "CASE WHEN jsonb_typeof(transcript) = 'array' THEN jsonb_array_length(transcript) ELSE 0 END",
+            (),
+            output_field=IntegerField(),
+        )
+    else:
+        message_count_expr = Func('transcript', function='json_array_length', output_field=IntegerField())
+    rows = (
+        SocialTheatreEvent.objects.filter(owner_id=owner, updated_at__gte=start, updated_at__lt=end)
+        .exclude(status='deleted')
+        .only('id', 'status', 'snapshot', 'source', 'participants', 'business_date', 'updated_at')
+        .annotate(message_count=message_count_expr)
+        .order_by('updated_at', 'pk')
+    )
     events, empty = [], None
     for row in rows:
         topic = (row.snapshot or {}).get('topic') or {}
-        if not row.transcript and not (row.status == 'running' and topic):
+        message_count = row.message_count or 0
+        if not message_count and not (row.status == 'running' and topic):
             if row.status in ('skipped', 'failed', 'expired', 'completed'):
                 empty = row
             continue
@@ -22,7 +39,7 @@ def theatre_feed(owner: str, start, end) -> list[dict]:
             'id': f'theatre:{row.pk}', 'source': 'theatre', 'category': 'interaction',
             'actorId': '', 'actorIds': [str(person['id']) for person in people],
             'actorName': names or '居民小剧场', 'occurredAt': local_time(row.updated_at).isoformat(),
-            'title': heading, 'detail': f'已保存{len(row.transcript)}条发言。' + (
+            'title': heading, 'detail': f'已保存{message_count}条发言。' + (
                 '可以继续查看讨论。' if row.status == 'running' else
                 '发言已保留，可从中断处继续。' if row.status == 'failed' else ''),
             'status': 'running' if row.status == 'running' else 'success' if row.status == 'completed' else 'paused',

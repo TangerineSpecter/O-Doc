@@ -9,6 +9,7 @@ export function useAgentRelation(enabled: boolean, includeDeparted = false) {
     const [selectedEdge, setSelectedEdge] = useState<AgentRelationEdge | null>(null);
     const activeRequest = useRef<AbortController | null>(null);
     const requestId = useRef(0);
+    const lastSignatureRef = useRef('');
 
     const reload = useCallback((quiet = false) => {
         activeRequest.current?.abort();
@@ -22,7 +23,11 @@ export function useAgentRelation(enabled: boolean, includeDeparted = false) {
         return getAgentRelations(controller.signal, includeDeparted)
             .then(data => {
                 if (controller.signal.aborted || id !== requestId.current) return;
-                setGraph(data);
+                const signature = JSON.stringify(data);
+                if (signature !== lastSignatureRef.current) {
+                    lastSignatureRef.current = signature;
+                    setGraph(data);
+                }
                 setError('');
             })
             .catch((reason: unknown) => {

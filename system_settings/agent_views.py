@@ -58,6 +58,18 @@ class AgentViewSet(LoadoutPortraitActions, viewsets.ModelViewSet):
     queryset = Agent.objects.select_related('model', 'model__provider', 'profession').all()
     serializer_class = AgentSerializer
 
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(queryset)
+        agents = list(page if page is not None else queryset)
+        from .agent_world.execution import resident_stamina
+        context = self.get_serializer_context()
+        context['stamina_map'] = resident_stamina(agents)
+        serializer = self.get_serializer(agents, many=True, context=context)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
+
     def get_object(self):
         agent = super().get_object()
         if agent.archived and self.request.method not in ('GET', 'HEAD', 'OPTIONS') and self.action not in ('archive', 'restore', 'destroy'):

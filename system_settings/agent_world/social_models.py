@@ -24,6 +24,11 @@ class Moment(LifeTimedModel):
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        indexes = [
+            models.Index(fields=['owner_id', 'is_valid', 'created_at'], name='social_moment_owner_valid'),
+        ]
+
 
 class MomentComment(LifeTimedModel):
     id = models.CharField(primary_key=True, max_length=40, default=life_id)
@@ -136,7 +141,10 @@ class SocialTheatreEvent(LifeTimedModel):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['owner_id', 'business_date', 'slot_index'], name='social_theatre_day_slot')]
-        indexes = [models.Index(fields=['owner_id', 'business_date', 'status'], name='social_theatre_owner_day')]
+        indexes = [
+            models.Index(fields=['owner_id', 'business_date', 'status'], name='social_theatre_owner_day'),
+            models.Index(fields=['owner_id', 'updated_at'], name='social_theatre_owner_upd'),
+        ]
 
 
 class SocialIntegrity(models.Model):

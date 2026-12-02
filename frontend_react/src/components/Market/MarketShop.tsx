@@ -21,8 +21,12 @@ export function MarketShop({shop, recentTransactions = []}: MarketShopProps) {
     useEffect(() => {
         const started = Date.now();
         const duration = Date.parse(shop.expiresAt) - Date.parse(shop.serverTime);
-        const tick = () => setRemaining(Math.max(0, Math.ceil((duration - (Date.now() - started)) / 1000)));
-        tick();
+        const tick = () => {
+            if (!document.hidden) {
+                setRemaining(Math.max(0, Math.ceil((duration - (Date.now() - started)) / 1000)));
+            }
+        };
+        setRemaining(Math.max(0, Math.ceil(duration / 1000)));
         const timer = setInterval(tick, 1000);
         return () => clearInterval(timer);
     }, [shop.expiresAt, shop.serverTime]);

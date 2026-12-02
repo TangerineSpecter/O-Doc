@@ -16,7 +16,9 @@ export function LotteryHero({round, config, onEnable, saving = false}: LotteryHe
 
     useEffect(() => {
         if (!round || round.status === 'settled') return;
-        const timer = window.setInterval(() => setNow(Date.now()), 1000);
+        const timer = window.setInterval(() => {
+            if (!document.hidden) setNow(Date.now());
+        }, 1000);
         return () => window.clearInterval(timer);
     }, [round]);
 

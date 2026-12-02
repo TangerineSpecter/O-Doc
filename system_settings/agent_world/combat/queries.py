@@ -1,13 +1,22 @@
 """Consistent read projections; hot reports remain permanently paginated."""
 from datetime import datetime
+from django.db import connection
+from django.db.models import F, Sum
 from .models import CombatProfile, EquipmentInstance, Exploration, CombatFact, CombatEncounter, CombatConfig, CombatRuntime
 from .store import current
 from .catalog import bundled
 from . import attributes, engine, equipment, equipment_effective
 from .profiles import stats
 from .permissions import local_runtime
-from ..inventory_stock import stock_quantity
+from ..inventory_stock import inventory_items
 from ..life_time import local_time
+
+
+def _combat_stock_quantities(actor_id: str, owner: str) -> dict[str, int]:
+    return dict(
+        inventory_items(actor_id, owner).filter(source__sku__startswith='combat.')
+        .order_by().values('source__sku').annotate(total=Sum('quantity')).values_list('source__sku', 'total')
+    )
 
 
 def resident_presence(owner: str | None = None) -> dict[str, dict]:
@@ -47,8 +56,9 @@ def market_context(owner,agent):
     equipment_effective.annotate_rows(equipment, catalog)
     for row in equipment:
         row.pop('catalog_id', None)
+    stock_counts = _combat_stock_quantities(agent.pk, owner)
     return {'potions':[row for row in catalog.tables['potions'] if int(row['required_level'])<=level and row['enabled']=='1'],
-        'materials':[row for row in catalog.tables['materials'] if stock_quantity(agent.pk,owner,'combat.'+row['id'])],
+        'materials':[row for row in catalog.tables['materials'] if stock_counts.get('combat.'+row['id'], 0)],
         'equipment':equipment}
 
 
@@ -60,7 +70,7 @@ def profile_view(owner,agent):
     equipment_items=list(EquipmentInstance.objects.filter(actor_id=agent.pk,owner_id=owner,sold=False).order_by('-created_at').values())
     equipment_effective.annotate_rows(equipment_items, catalog)
     from ..market_models import MarketListing
-    active_listings = MarketListing.objects.filter(owner_id=owner, status='active').values('id', 'item')
+    active_listings = MarketListing.objects.filter(owner_id=owner, seller_id=agent.pk, status='active').values('id', 'item')
     listed_ids = {}
     for listing in active_listings:
         source = ((listing.get('item') or {}).get('source') or {})
@@ -69,7 +79,7 @@ def profile_view(owner,agent):
     for item in equipment_items:
         item['market_listed'] = item['id'] in listed_ids
         item['market_listing_id'] = listed_ids.get(item['id'])
-    discovered_equipment=set(EquipmentInstance.objects.filter(owner_id=owner,actor_id=agent.pk).values_list('template_id',flat=True))
+    discovered_equipment=set(EquipmentInstance.objects.filter(owner_id=owner,actor_id=agent.pk).order_by().values_list('template_id',flat=True).distinct())
     for item in equipment_items:
         snapshot=item.get('snapshot') or {}
         template=catalog.index['equipment_templates'].get(item['template_id'])
@@ -104,8 +114,24 @@ def profile_view(owner,agent):
         encountered.update(ids-{None})
         if encounter['result'].get('killed'):defeated.update(ids-{None})
     # Shared waves may be left after a partial clear; actual personal kill receipts remain authoritative.
-    for payload in CombatFact.objects.filter(owner_id=owner,actor_id=agent.pk,kind='round').values_list('payload',flat=True):
-        defeated.update(e['monster']['id'] for e in payload.get('events',[]) if e.get('kind')=='kill' and e.get('monster',{}).get('id'))
+    round_facts = CombatFact.objects.filter(owner_id=owner, actor_id=agent.pk, kind='round')
+    if connection.vendor == 'postgresql':
+        from ..analytics.combat_receipt_projection import CombatReceiptProjection
+        round_payloads = (
+            round_facts.filter(payload__contains={'events': [{'kind': 'kill'}]})
+            .annotate(kill_receipt=CombatReceiptProjection(F('payload')))
+            .values_list('kill_receipt', flat=True)
+        )
+    else:
+        round_payloads = round_facts.values_list('payload', flat=True)
+    for payload in round_payloads.iterator(chunk_size=500):
+        if not isinstance(payload, dict):
+            continue
+        defeated.update(
+            e['monster']['id']
+            for e in payload.get('events', [])
+            if isinstance(e, dict) and e.get('kind') == 'kill' and isinstance(e.get('monster'), dict) and e['monster'].get('id')
+        )
     # A partially cleared shared wave may not mark its encounter killed. Its
     # compact settlement remains the authoritative personal kill evidence.
     from .analytics_models import CombatPartySettlement
@@ -123,10 +149,11 @@ def profile_view(owner,agent):
         for kill in marker.content['kills']:
             if any(person['actor_id'] == agent.pk for person in kill['participants']):
                 defeated.add(kill['monster']['id'])
+    stock_counts = _combat_stock_quantities(agent.pk, owner)
     return {'initialized':bool(profile),'actor_id':agent.pk,'progression':progression,'attributes':derived, **resources,
         'loadout':profile.loadout if profile else {},'equipment':equipment_items,'skills':skills,
-        'potions':[{**row,'owned':stock_quantity(agent.pk,owner,'combat.'+row['id'])} for row in catalog.tables['potions']],
-        'materials':[{**row,'owned':stock_quantity(agent.pk,owner,'combat.'+row['id'])} for row in catalog.tables['materials']],
+        'potions':[{**row,'owned':stock_counts.get('combat.'+row['id'], 0)} for row in catalog.tables['potions']],
+        'materials':[{**row,'owned':stock_counts.get('combat.'+row['id'], 0)} for row in catalog.tables['materials']],
         'active_exploration_id':run.pk if run else None,'promotion_options':options,'promotion_busy':promotion_busy,
         'reselect_options':attributes.reselect_options(catalog),'reselect_blocked':reselect_blocked,
         'rest_until':local_time(profile.rest_until).isoformat() if profile and profile.rest_until else None,

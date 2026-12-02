@@ -20,6 +20,10 @@ logger=logging.getLogger(__name__)
 
 def recover_stopped_process():
     """A hard stop may skip atexit. Revoke permits before a new process advances."""
+    requests = CombatRuntime.objects.filter(pk='combat-worker').values_list('requests', flat=True).first()
+    pid = requests.get('process_id') if isinstance(requests, dict) else None
+    if not pid or pid == os.getpid():
+        return
     with farm_gate():
         runtime=CombatRuntime.objects.filter(pk='combat-worker').first()
         pid=runtime.requests.get('process_id') if runtime else None
@@ -63,51 +67,72 @@ def promote_one(identity):
 
 def advance():
     recover_stopped_process()
-    from ..life_activity_recovery import reconcile
-    reconcile(domain='exploration')
+    for key, worker in list(_preparations.items()):
+        if not worker.is_alive():
+            _preparations.pop(key, None)
+    from .models import CombatProfile
+    from .party_models import AdventureParty
+    from .reservation_models import AdventureReservation
+    now_storage = storage_time(local_time())
+    has_open_runs = Exploration.objects.filter(status__in=('preparing', 'active', 'paused', 'settling')).exists()
+    has_active_party = AdventureParty.objects.filter(status='active').exists()
+    has_reservations = AdventureReservation.objects.filter(status__in=('reserved', 'preparing', 'active')).exists()
+    has_promotions = CombatRuntime.objects.filter(promotion_pending=True).exists()
+    has_due_rests = CombatProfile.objects.filter(rest_until__isnull=False, rest_until__lte=now_storage).exists()
+    if not (has_open_runs or has_active_party or has_reservations or has_promotions or has_due_rests):
+        return
+    if has_open_runs:
+        from ..life_activity_recovery import reconcile
+        reconcile(domain='exploration')
     with execution_lease(CombatRuntime,{'pk':'combat-worker'}) as token:
         if not token:return
-        CombatRuntime.objects.filter(pk='combat-worker',token=token).update(requests={'process_id':os.getpid()})
-        from ..life_models import LifeConfig
-        from .reservation_execution import tick as tick_reservations
-        for life_config in LifeConfig.objects.all():
-            tick_reservations(life_config)
-        from .recovery import recover
-        recover()
-        recover_expired_rests()
-        for row in Exploration.objects.filter(status='active',next_tick_at__lte=storage_time(local_time())).exclude(snapshot__has_key='party_id').values('id','revision'):
-            tick(row['id'],row['revision'])
-        from .party_models import AdventureParty
-        from .party_tick import tick as party_tick
-        for row in AdventureParty.objects.filter(status='active').values('id', 'revision'):
-            party_tick(row['id'], row['revision'])
-        for pending in Exploration.objects.filter(status='preparing').exclude(phase__in=('waiting_party', 'waiting_reservation')).filter(id__in=CombatRuntime.objects.filter(authorized=True).values('id')):
-            from datetime import datetime
-            retry = pending.snapshot.get('preparation_retry_at')
-            if retry and local_time(datetime.fromisoformat(retry)) > local_time():
-                continue
-            identity = pending.pk
-            existing=_preparations.get(identity)
-            if existing and existing.is_alive():continue
-            worker=threading.Thread(target=prepare_one,args=(identity,),name='combat-prepare',daemon=True)
-            _preparations[identity]=worker;worker.start()
-        from .models import CombatProfile
-        from .facts import append
-        from django.db import transaction
-        promotable=Exploration.objects.filter(
-            (Q(ended_at__isnull=False)|Q(status='paused')),
-            id__in=CombatRuntime.objects.filter(promotion_pending=True).values('id'))
-        for run in promotable:
-            with farm_gate(),transaction.atomic():
-                runtime=CombatRuntime.objects.select_for_update().filter(pk=run.pk).first()
-                if not runtime or not runtime.promotion_pending or runtime.requests.get('promotion_allowed'):
+        pid = os.getpid()
+        current_requests = CombatRuntime.objects.filter(pk='combat-worker', token=token).values_list('requests', flat=True).first()
+        if not isinstance(current_requests, dict) or current_requests.get('process_id') != pid:
+            CombatRuntime.objects.filter(pk='combat-worker',token=token).update(requests={'process_id':pid})
+        if has_reservations:
+            from ..life_models import LifeConfig
+            from .reservation_execution import tick as tick_reservations
+            for life_config in LifeConfig.objects.all():
+                tick_reservations(life_config)
+        if has_open_runs:
+            from .recovery import recover
+            recover()
+        if has_due_rests:
+            recover_expired_rests()
+        if has_open_runs:
+            for row in Exploration.objects.filter(status='active',next_tick_at__lte=storage_time(local_time())).exclude(snapshot__has_key='party_id').values('id','revision'):
+                tick(row['id'],row['revision'])
+        if has_active_party:
+            from .party_tick import tick as party_tick
+            for row in AdventureParty.objects.filter(status='active').values('id', 'revision'):
+                party_tick(row['id'], row['revision'])
+        if has_open_runs:
+            for pending in Exploration.objects.filter(status='preparing').exclude(phase__in=('waiting_party', 'waiting_reservation')).filter(id__in=CombatRuntime.objects.filter(authorized=True).values('id')):
+                from datetime import datetime
+                retry = pending.snapshot.get('preparation_retry_at')
+                if retry and local_time(datetime.fromisoformat(retry)) > local_time():
                     continue
-                append(CombatProfile.objects.get(pk=run.actor_id),run.pk+':promotion_attempt','promotion_attempt',{},run)
-                runtime.promotion_pending=False
-                runtime.requests={**runtime.requests,'promotion_allowed':True};runtime.save(update_fields=['promotion_pending','requests'])
-            threading.Thread(target=promote_one,args=(run.pk,),name='combat-promotion',daemon=True).start()
-        for key,worker in list(_preparations.items()):
-            if not worker.is_alive():_preparations.pop(key,None)
+                identity = pending.pk
+                existing=_preparations.get(identity)
+                if existing and existing.is_alive():continue
+                worker=threading.Thread(target=prepare_one,args=(identity,),name='combat-prepare',daemon=True)
+                _preparations[identity]=worker;worker.start()
+        if has_promotions:
+            from .facts import append
+            from django.db import transaction
+            promotable=Exploration.objects.filter(
+                (Q(ended_at__isnull=False)|Q(status='paused')),
+                id__in=CombatRuntime.objects.filter(promotion_pending=True).values('id'))
+            for run in promotable:
+                with farm_gate(),transaction.atomic():
+                    runtime=CombatRuntime.objects.select_for_update().filter(pk=run.pk).first()
+                    if not runtime or not runtime.promotion_pending or runtime.requests.get('promotion_allowed'):
+                        continue
+                    append(CombatProfile.objects.get(pk=run.actor_id),run.pk+':promotion_attempt','promotion_attempt',{},run)
+                    runtime.promotion_pending=False
+                    runtime.requests={**runtime.requests,'promotion_allowed':True};runtime.save(update_fields=['promotion_pending','requests'])
+                threading.Thread(target=promote_one,args=(run.pk,),name='combat-promotion',daemon=True).start()
 
 
 def recover_expired_rests(now=None):

@@ -217,8 +217,11 @@ class LifeScheduleView(APIView):
             if start.tzinfo is None:start=start.replace(tzinfo=SHANGHAI)
             if end.tzinfo is None:end=end.replace(tzinfo=SHANGHAI)
             if not timedelta(0)<end-start<=timedelta(days=366):raise ValueError('查询范围须为1至366天')
-            from .life_schedule_query import select_source, source_counts, status_summary, with_display_time
-            qs=with_display_time(qs).filter(_display_at__gte=storage_time(start),_display_at__lt=storage_time(end))
+            from .life_schedule_query import prefilter_display_window, select_source, source_counts, status_summary, with_display_time
+            owner = owner_of(request)
+            start_s, end_s = storage_time(start), storage_time(end)
+            qs = prefilter_display_window(qs, owner, start_s, end_s)
+            qs = with_display_time(qs).filter(_display_at__gte=start_s, _display_at__lt=end_s)
             if request.query_params.get('actor_id'):qs=qs.filter(actor_id=request.query_params['actor_id'])
             counts = source_counts(qs)
             qs = select_source(qs, request.query_params.get('source', 'all'))

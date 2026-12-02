@@ -49,6 +49,9 @@ class MarketListing(models.Model):
     class Meta:
         app_label = 'system_settings'
         ordering = ['-created_at', 'id']
+        indexes = [
+            models.Index(fields=['owner_id', 'status'], name='market_listing_owner_status'),
+        ]
 
 
 class MarketSession(models.Model):
@@ -70,6 +73,10 @@ class MarketSession(models.Model):
     class Meta:
         app_label = 'system_settings'
         ordering = ['-created_at', 'id']
+        indexes = [
+            models.Index(fields=['status', 'expires_at'], name='market_sess_status_expires'),
+            models.Index(fields=['owner_id', 'created_at'], name='market_sess_owner_created'),
+        ]
 
 
 class MarketTransaction(models.Model):
@@ -85,6 +92,9 @@ class MarketTransaction(models.Model):
     class Meta:
         app_label = 'system_settings'
         ordering = ['-created_at', 'id']
+        indexes = [
+            models.Index(fields=['owner_id', 'created_at'], name='market_tx_owner_created'),
+        ]
 
 
 class MarketRuntime(models.Model):

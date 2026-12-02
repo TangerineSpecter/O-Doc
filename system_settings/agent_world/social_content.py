@@ -77,14 +77,20 @@ def delete_moment(owner, key, actor):
     invalidate(owner, 'moment', row.pk)
 
 
-def moment_data(row, viewer):
+def moment_data(row, viewer, *, likes=None, comment_count=None):
+    if likes is None:
+        valid_likes = list(row.likes.filter(is_valid=True).order_by('updated_at', 'pk').only('actor_id', 'identity'))
+    else:
+        valid_likes = likes
+    if comment_count is None:
+        comment_count = row.comments.filter(is_valid=True).count()
     return {'id': row.pk, 'actor_id': row.actor_id, 'identity': row.identity, 'content': row.content,
             'images': row.images, 'image_state': {k: v for k, v in row.image_state.items() if k in ('status', 'error', 'task_id')},
             'can_retry_image': bool(row.image_state.get('request')), 'created_at': row.created_at, 'updated_at': row.updated_at,
-            'like_count': row.likes.filter(is_valid=True).count(),
-            'liked_by': [{'actor_id': like.actor_id, 'identity': like.identity} for like in row.likes.filter(is_valid=True).order_by('updated_at', 'pk')],
-            'liked': row.likes.filter(actor_id=viewer, is_valid=True).exists(),
-            'comment_count': row.comments.filter(is_valid=True).count(), 'can_delete': row.actor_id == viewer}
+            'like_count': len(valid_likes),
+            'liked_by': [{'actor_id': like.actor_id, 'identity': like.identity} for like in valid_likes],
+            'liked': any(like.actor_id == viewer for like in valid_likes),
+            'comment_count': comment_count, 'can_delete': row.actor_id == viewer}
 
 
 def comment_data(row):

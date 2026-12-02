@@ -9,8 +9,12 @@ export function useRandomTaskProgress(tasks: AgentTaskConfig[], visible: boolean
     useEffect(() => {
         if (!visible || !hasRandom) return;
         let stopped = false;
-        let timer: ReturnType<typeof setTimeout>;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const scheduleNext = () => {
+            if (!stopped && !document.hidden) timer = setTimeout(refresh, 30000);
+        };
         const refresh = async () => {
+            if (stopped || document.hidden) return;
             try {
                 const response = await getAgentTasks();
                 if (!stopped) {
@@ -20,12 +24,21 @@ export function useRandomTaskProgress(tasks: AgentTaskConfig[], visible: boolean
             } catch {
                 if (!stopped) setRefreshFailed(true);
             } finally {
-                if (!stopped) timer = setTimeout(refresh, 30000);
+                scheduleNext();
             }
         };
-        void refresh();
-        return () => {stopped = true; clearTimeout(timer);};
-    }, [visible, hasRandom, tasks]);
+        const onVisibility = () => {
+            clearTimeout(timer);
+            if (!document.hidden) void refresh();
+        };
+        document.addEventListener('visibilitychange', onVisibility);
+        scheduleNext();
+        return () => {
+            stopped = true;
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', onVisibility);
+        };
+    }, [visible, hasRandom]);
     return {refreshFailed, progressByTask: Object.fromEntries(tasks.map(task => {
         const live = liveTasks.find(item => item.id === task.id && item.updatedAt === task.updatedAt);
         return [task.id, live ? live.randomProgress : task.randomProgress];

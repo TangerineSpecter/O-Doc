@@ -314,8 +314,8 @@ class AnalyticsTests(TestCase):
     def test_custom_work_not_builtin_double_count(self):
         custom = AgentTask.objects.create(name='自定义', task_kind='custom', agent=self.b)
         builtin = AgentTask.objects.create(name='旅行', task_kind='travel', agent=self.b)
-        AgentRunRecord.objects.create(task=custom, task_name='自定义', agent=self.b, started_at=self.at)
-        AgentRunRecord.objects.create(task=builtin, task_name='旅行', agent=self.b, started_at=self.at)
+        AgentRunRecord.objects.create(task=custom, task_name='自定义', agent=self.b, started_at=self.at, status='success')
+        AgentRunRecord.objects.create(task=builtin, task_name='旅行', agent=self.b, started_at=self.at, status='success')
         result = self.fetch(self.b.pk)
         self.assertEqual(next(row['count'] for row in result['categories'] if row['key']=='work'), 1)
 
@@ -342,11 +342,73 @@ class AnalyticsTests(TestCase):
 
     def test_multi_resident_work_starts_and_failures(self):
         task = AgentTask.objects.create(name='协作', task_kind='custom', agent=self.a)
-        AgentRunRecord.objects.create(task=task, task_name='协作', agent=self.a, started_at=self.at,
+        AgentRunRecord.objects.create(task=task, task_name='协作', agent=self.a, started_at=self.at, status='success',
             agent_runs=[{'agent': self.a.pk}, {'agent': self.b.pk}])
         AgentRunRecord.objects.create(task=task, task_name='失败', agent=self.a, started_at=self.at, status='failed')
+        AgentRunRecord.objects.create(task=task, task_name='进行中', agent=self.a, started_at=self.at, status='running')
         result = self.fetch()
         self.assertEqual(next(row['count'] for row in result['categories'] if row['key'] == 'work'), 2)
+
+    def test_unfinished_activities_are_excluded_until_completed(self):
+        from ..market_models import MarketSession, MarketTransaction
+        from ..fishing.models import FishingEvent, FishingTrip
+
+        session = MarketSession.objects.create(
+            pk='open-market', owner_id='admin', actor_id=self.a.pk, actor_name=self.a.name,
+            status='active', created_at=self.at, expires_at=self.at + timedelta(minutes=5),
+        )
+        MarketTransaction.objects.create(
+            pk='tx-open', owner_id='admin', session=session, actor_id=self.a.pk, actor_name=self.a.name,
+            operation={'kind': 'sell'}, result={'success': True, 'name': '番茄'}, created_at=self.at,
+        )
+        WorldLedger.objects.create(
+            pk='market:tx-open:' + self.a.pk, agent_id=self.a.pk, agent_name=self.a.name,
+            kind='market', amount=Decimal('12.50'), created_at=self.at,
+            snapshot={'market_transaction_id': 'tx-open'},
+        )
+        journey = TravelJourney.objects.create(
+            pk='open-travel', actor_id=self.a.pk, owner_id='admin', status='active',
+            destination_id='dest-1', departed_at=self.at,
+        )
+        trip = FishingTrip.objects.create(
+            id='open-fish', life_item_id='open-fish', owner_id='admin',
+            actor_id=self.a.pk, actor_name=self.a.name, status='active', departed_at=self.at,
+        )
+        FishingEvent.objects.create(
+            id='open-fish:1', trip=trip, sequence=1, kind='cast',
+            data={'outcome': {'kind': 'fish'}, 'catch': {'king': False}, 'experience': 10},
+            created_at=self.at,
+        )
+
+        during = self.fetch(self.a.pk)
+        cats = {row['key']: row['count'] for row in during['categories']}
+        self.assertEqual(cats['market'], 0)
+        self.assertEqual(cats['travel'], 0)
+        self.assertEqual(cats['fishing'], 0)
+        self.assertEqual(during['overview']['income'], '0.00')
+        self.assertEqual(during['fishingComparison'][0]['trips'], 0)
+        self.assertEqual(during['fishingComparison'][0]['casts'], 0)
+        ledger_during = self.client.get('/api/settings/agent-world/analytics/ledger/', {
+            'start_date': '2026-10-01', 'end_date': '2026-10-02', 'actor_id': self.a.pk,
+        }).data['data']['items']
+        self.assertEqual(ledger_during, [])
+
+        MarketSession.objects.filter(pk=session.pk).update(status='closed', ended_at=self.at + timedelta(minutes=2))
+        TravelJourney.objects.filter(pk=journey.pk).update(status='completed', returned_at=self.at + timedelta(hours=1))
+        FishingTrip.objects.filter(pk=trip.pk).update(status='completed', ended_at=self.at + timedelta(minutes=30))
+
+        after = self.fetch(self.a.pk)
+        cats = {row['key']: row['count'] for row in after['categories']}
+        self.assertEqual(cats['market'], 1)
+        self.assertEqual(cats['travel'], 1)
+        self.assertEqual(cats['fishing'], 1)
+        self.assertEqual(after['overview']['income'], '12.50')
+        self.assertEqual(after['fishingComparison'][0]['trips'], 1)
+        self.assertEqual(after['fishingComparison'][0]['casts'], 1)
+        ledger_after = self.client.get('/api/settings/agent-world/analytics/ledger/', {
+            'start_date': '2026-10-01', 'end_date': '2026-10-02', 'actor_id': self.a.pk,
+        }).data['data']['items']
+        self.assertEqual(len(ledger_after), 1)
 
     def test_actor_permission_and_window_bounded_query_count(self):
         from django.db import connection

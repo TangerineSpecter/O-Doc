@@ -1,4 +1,5 @@
 """Read-only projections; reports are loaded only for the selected match."""
+from django.db.models import Prefetch
 from .life_time import local_time
 from .tournament_models import Tournament, TournamentMatch
 from .tournament_rules import at_two, next_sunday
@@ -9,7 +10,7 @@ def iso(value):
 
 
 def summary(event: Tournament, avatars: dict | None = None) -> dict:
-    due = event.rounds.filter(status='pending').order_by('number').first()
+    due = None if event.status in ('completed', 'skipped') else event.rounds.filter(status='pending').order_by('number').first()
     if avatars is None:
         from system_settings.models import Agent
         actor_ids = [row['id'] for row in event.roster if not row.get('avatar')]
@@ -35,10 +36,13 @@ def _reward_result(result, catalog_cache):
 
 def detail(event: Tournament, avatars: dict | None = None) -> dict:
     catalog_cache = {}
+    rounds = event.rounds.order_by('number').prefetch_related(
+        Prefetch('matches', queryset=TournamentMatch.objects.defer('report').order_by('number'))
+    )
     return {**summary(event, avatars), 'rounds': [{'id': row.pk, 'number': row.number, 'phase': row.phase,
         'entrant_count': len(row.entrants), 'status': row.status, 'scheduled_at': iso(row.scheduled_at),
-        'completed_at': iso(row.completed_at), 'matches': [match_summary(m) for m in row.matches.order_by('number')]}
-        for row in event.rounds.order_by('number').prefetch_related('matches')],
+        'completed_at': iso(row.completed_at), 'matches': [match_summary(m) for m in row.matches.all()]}
+        for row in rounds],
         'rewards': [{'id': row.pk, 'place': row.place, 'actor_id': row.actor_id, 'status': row.status,
                      'result': _reward_result(row.result, catalog_cache), 'granted_at': iso(row.granted_at)} for row in event.rewards.order_by('place')]}
 

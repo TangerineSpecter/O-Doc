@@ -1,6 +1,10 @@
 /** Rasterize once so ECharts uses a circular image without relying on SVG external resources. */
+const avatarCache = new Map<string, Promise<string | null>>();
+
 export function circularRelationAvatar(avatar: string): Promise<string | null> {
-    return new Promise(resolve => {
+    const cached = avatarCache.get(avatar);
+    if (cached) return cached;
+    const task = new Promise<string | null>(resolve => {
         const image = new Image();
         image.crossOrigin = 'anonymous';
         image.onload = () => {
@@ -9,6 +13,7 @@ export function circularRelationAvatar(avatar: string): Promise<string | null> {
                 canvas.width = canvas.height = 128;
                 const context = canvas.getContext('2d');
                 if (!context || !image.naturalWidth || !image.naturalHeight) {
+                    avatarCache.delete(avatar);
                     resolve(null);
                     return;
                 }
@@ -19,10 +24,16 @@ export function circularRelationAvatar(avatar: string): Promise<string | null> {
                 context.drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2, side, side, 0, 0, 128, 128);
                 resolve(`image://${canvas.toDataURL('image/png')}`);
             } catch {
+                avatarCache.delete(avatar);
                 resolve(null);
             }
         };
-        image.onerror = () => resolve(null);
+        image.onerror = () => {
+            avatarCache.delete(avatar);
+            resolve(null);
+        };
         image.src = avatar;
     });
+    avatarCache.set(avatar, task);
+    return task;
 }

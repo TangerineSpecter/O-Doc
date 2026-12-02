@@ -10,6 +10,8 @@ from .consistency import analytics_snapshot
 from .day_report import combine
 from .models import ARCHIVE_VERSION as VERSION, ResidentAnalyticsDay, ResidentAnalyticsWork
 
+REFRESH_INTERVAL = timedelta(minutes=10)
+
 
 def days_between(first, last):
     return [first + timedelta(days=i) for i in range((last-first).days + 1)]
@@ -104,5 +106,5 @@ def publish(work, data):
         current.verified_digest = digest
         current.dirty = current.generation != work.generation
         current.error = ''
-        current.after = timezone.now() + timedelta(seconds=5)
+        current.after = timezone.now() + REFRESH_INTERVAL
         current.save(update_fields=['verified_digest', 'dirty', 'error', 'after'])

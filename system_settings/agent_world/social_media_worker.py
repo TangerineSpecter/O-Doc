@@ -32,6 +32,9 @@ def _loop() -> None:
 
 def start_manual_image_worker() -> None:
     global _thread
+    from system_settings.models import WorldActionRuntime
+    if not WorldActionRuntime.objects.filter(pk__startswith='social-img:', enabled=True).exists():
+        return
     with _lock:
         if _thread and _thread.is_alive(): return
         def run() -> None:

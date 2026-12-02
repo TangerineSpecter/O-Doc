@@ -3,11 +3,12 @@ import {getCurrentSocialTheatreEvent} from '../api/social';
 import type {SocialTheatreEvent} from '../types/api/social';
 import {theatrePollInterval} from '../utils/socialTheatre';
 
-export function useSocialTheatreLatest(refreshToken = 0) {
+export function useSocialTheatreLatest(refreshToken = 0, paused = false) {
     const [event, setEvent] = useState<SocialTheatreEvent | null>(null);
     const [loadedToken, setLoadedToken] = useState<number | null>(null);
 
     useEffect(() => {
+        if (paused) return undefined;
         let timer: number | undefined;
         let request: AbortController | undefined;
         let interval = theatrePollInterval();
@@ -36,7 +37,7 @@ export function useSocialTheatreLatest(refreshToken = 0) {
         };
         const onVisibility = () => {
             stop();
-            void poll();
+            if (!document.hidden) void poll();
         };
         void poll();
         document.addEventListener('visibilitychange', onVisibility);
@@ -44,7 +45,7 @@ export function useSocialTheatreLatest(refreshToken = 0) {
             stop();
             document.removeEventListener('visibilitychange', onVisibility);
         };
-    }, [refreshToken]);
+    }, [paused, refreshToken]);
 
     return {event, loading: loadedToken !== refreshToken};
 }

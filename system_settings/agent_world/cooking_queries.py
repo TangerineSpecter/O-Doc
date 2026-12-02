@@ -4,7 +4,7 @@ from django.db.models import Sum, Count
 from system_settings.models import Agent
 from .cooking_models import CookingSkill, CookingOperation, CookingCatalog
 from .cooking_catalog import rules_for, INGREDIENTS, DESCRIPTION, skill_progress
-from .inventory_stock import inventory_items, preview_cost
+from .inventory_stock import inventory_items
 from .cooking_materials import material_pool, allocate
 from .cooking_quality import STRATEGIES, estimate
 from .cooking_plan import base_values_for
@@ -41,6 +41,23 @@ def overview(owner: str, actor_id: str) -> dict:
     return {'actor_id': actor_id, **skill_progress(skill.experience if skill else 0)}
 
 
+def _pool_cost(pool_by_sku: dict[str, list[tuple[int, dict]]], sku: str, quantity: int) -> Decimal:
+    rows = pool_by_sku.get(sku) or ()
+    if sku.startswith(('crop.', 'dish.', 'elixir.')):
+        ordered = [row for _, row in sorted(rows, key=lambda item: (item[1]['stars'], item[0]))]
+    else:
+        ordered = [row for _, row in rows]
+    remaining, amount = quantity, Decimal(0)
+    for row in ordered:
+        for lot in row['lots']:
+            used = min(remaining, lot['quantity'])
+            amount += Decimal(lot['price']) * used
+            remaining -= used
+    if remaining:
+        raise ValueError('库存不足')
+    return amount
+
+
 def recipes(owner: str, agent: Agent | None = None) -> list[dict]:
     progress = overview(owner, agent.pk) if agent else skill_progress(0)
     energy = stamina(agent) if agent else Decimal(0)
@@ -55,6 +72,9 @@ def recipes(owner: str, agent: Agent | None = None) -> list[dict]:
     prices = {f'crop.{k}': Decimal(str(v['sale_price'])) for k, v in farm_rules['crops'].items()}
     prices.update({'product.chicken.normal': Decimal(str(farm_rules['animals']['chicken']['sale_price'])), 'product.cow.normal': Decimal(str(farm_rules['animals']['cow']['sale_price']))})
     pool = material_pool(agent.pk, owner) if agent else []
+    pool_by_sku: dict[str, list[tuple[int, dict]]] = {}
+    for idx, entry in enumerate(pool):
+        pool_by_sku.setdefault(entry['sku'], []).append((idx, entry))
     base_values = base_values_for(owner)
     result = []
     for key, rule in rules_for(owner).items():
@@ -62,7 +82,7 @@ def recipes(owner: str, agent: Agent | None = None) -> list[dict]:
         portions = min(row['owned'] // row['quantity'] for row in ingredients)
         state = 'unselected' if not agent else 'locked' if progress['level'] < rule['required_level'] else 'missing' if not portions else 'tired' if energy < rule['energy_cost'] else 'ready'
         asset_id = icons.get('dish.' + key)
-        raw_value = (sum((preview_cost(agent.pk, owner, row['sku'], row['quantity']) for row in ingredients), Decimal(0))
+        raw_value = (sum((_pool_cost(pool_by_sku, row['sku'], row['quantity']) for row in ingredients), Decimal(0))
                      if agent and portions else sum(prices[row['sku']] * row['quantity'] for row in ingredients))
         previews = []
         if agent and portions:

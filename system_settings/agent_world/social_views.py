@@ -8,7 +8,7 @@ from utils.response_utils import success_result, valid_result
 from utils.drf_utils import get_current_user_identifier
 from article.annotation_service import get_user_identity
 from .farm_gate import guarded
-from .social_models import Moment, MomentComment, SocialInbox
+from .social_models import Moment, MomentComment, MomentLike, SocialInbox
 from .social_content import publish, comment, like, delete_moment, moment_data, comment_data
 from .social_discussion import user_actor, user_notifications
 from .social_config import config_for, ensure_participants, settings_for, validate
@@ -69,7 +69,19 @@ class SocialView(APIView):
             marker = rows.filter(pk=cursor).first()
             if marker: rows = rows.filter(Q(created_at__lt=marker.created_at) | Q(created_at=marker.created_at, pk__lt=marker.pk))
         values = list(rows[:31])
-        return success_result({'moments': [moment_data(r, actor) for r in values[:30]],
+        page_rows = values[:30]
+        moment_ids = [r.pk for r in page_rows]
+        likes_by_moment = {pk: [] for pk in moment_ids}
+        comments_by_moment = {}
+        if moment_ids:
+            from django.db.models import Count
+            for like in MomentLike.objects.filter(moment_id__in=moment_ids, is_valid=True).order_by('updated_at', 'pk').only('moment_id', 'actor_id', 'identity'):
+                likes_by_moment[like.moment_id].append(like)
+            comments_by_moment = dict(
+                MomentComment.objects.filter(moment_id__in=moment_ids, is_valid=True)
+                .values('moment_id').annotate(total=Count('pk')).values_list('moment_id', 'total')
+            )
+        return success_result({'moments': [moment_data(r, actor, likes=likes_by_moment[r.pk], comment_count=comments_by_moment.get(r.pk, 0)) for r in page_rows],
                                'next_cursor': values[29].pk if len(values) > 30 else None})
 
     @guarded

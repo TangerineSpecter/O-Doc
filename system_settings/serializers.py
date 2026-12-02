@@ -107,6 +107,9 @@ class AgentSerializer(PostScopeValidation, serializers.ModelSerializer):
         return {**((self.instance.role_profile or {}) if self.instance else {}), **validated}
 
     def get_stamina(self, obj):
+        stamina_map = self.context.get('stamina_map')
+        if stamina_map is not None and obj.pk in stamina_map:
+            return str(stamina_map[obj.pk].quantize(Decimal('0.01')))
         from .agent_world.execution import stamina
         return str(stamina(obj).quantize(Decimal('0.01')))
 
