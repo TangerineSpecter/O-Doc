@@ -49,4 +49,4 @@ export const defaultInvestmentTask: AgentTaskConfig = {...defaultPostInteraction
 
 export const defaultExplorationTask: AgentTaskConfig = {...defaultPostInteractionTask, taskKind: 'exploration', name: '迷宫探索'};
 
-export const defaultMemoCaptureTask: AgentTaskConfig = {...defaultPostInteractionTask, taskKind: 'memo_capture', name: '随手记', scheduleMode: 'random', randomPeriod: 'weekly', randomCount: 3, schedule: '每周总计 3 次机会', enabled: false};
+export const defaultMemoCaptureTask: AgentTaskConfig = {...defaultPostInteractionTask, taskKind: 'memo_capture', name: '随手记', scheduleMode: 'random', randomPeriod: 'weekly', randomCount: 3, schedule: '每周总计 3 次机会', enabled: false, memoConfig: {ownerId: '', searchServerId: '', enableKnowledgeBase: true}};

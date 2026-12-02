@@ -6,27 +6,84 @@ import {BuiltinPostTaskCard} from './BuiltinPostTaskCard';
 import {RandomTaskNumberInput} from './RandomTaskNumberInput';
 import {Select} from '@/components/common/Select';
 import {useEscapeDismissal} from '@/hooks/useEscapeDismissal';
-import type {AgentConfig, AgentTaskConfig} from '@/types/api/setting';
+import type {AgentConfig, AgentTaskConfig, MCPServerConfig} from '@/types/api/setting';
 import {defaultMemoCaptureTask} from './builtinTasks';
-interface Props {task?: AgentTaskConfig; agents: AgentConfig[]; models: {value: string; label: React.ReactNode}[]; progress?: AgentTaskConfig['randomProgress']; running: boolean; onSave: (task: Partial<AgentTaskConfig>) => Promise<boolean>; onRun: (id: string) => void}
-export function MemoCaptureSettings({task, agents, models, progress, running, onSave, onRun}: Props) {
+
+interface Props {
+    task?: AgentTaskConfig;
+    agents: AgentConfig[];
+    models: {value: string; label: React.ReactNode}[];
+    mcpServers?: MCPServerConfig[];
+    progress?: AgentTaskConfig['randomProgress'];
+    running: boolean;
+    onSave: (task: Partial<AgentTaskConfig>) => Promise<boolean>;
+    onRun: (id: string) => void;
+}
+
+export function MemoCaptureSettings({task, agents, models, mcpServers = [], progress, running, onSave, onRun}: Props) {
     const [open, setOpen] = useState(false);
     const [participants, setParticipants] = useState<string[]>([]);
     const [count, setCount] = useState(3);
     const [prompt, setPrompt] = useState('');
     const [model, setModel] = useState('');
+    const [searchServerId, setSearchServerId] = useState('');
+    const [enableKnowledgeBase, setEnableKnowledgeBase] = useState(true);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     useEscapeDismissal(open, () => setOpen(false));
-    const configure = () => {setParticipants(task?.agents || []); setCount(task?.randomCount || 3); setPrompt(task?.prompt || ''); setModel(task?.model || ''); setError(''); setOpen(true);};
-    const save = async () => {
-        if (!participants.length || !Number.isSafeInteger(count) || count < 1 || count > 10000) {setError('请选择居民，并填写 1～10000 的每周总机会数'); return;}
-        setBusy(true);
-        try {if (await onSave({...defaultMemoCaptureTask, ...task, id: task?.id || undefined, agent: participants[0], agents: participants, randomCount: count, model: model || null, prompt})) setOpen(false); else setError('保存失败，请检查配置');}
-        catch (e) {setError((e as Error).message);}
-        finally {setBusy(false);}
+
+    const searchServers = mcpServers.filter(
+        s => s.enabled && s.transport === 'streamableHttp' && s.tools?.some(t => ['tavily_search', 'tavily-search'].includes(t.name) && t.enabled !== false),
+    );
+
+    const configure = () => {
+        setParticipants(task?.agents || []);
+        setCount(task?.randomCount || 3);
+        setPrompt(task?.prompt || '');
+        setModel(task?.model || '');
+        setSearchServerId(task?.memoConfig?.searchServerId || '');
+        setEnableKnowledgeBase(task?.memoConfig?.enableKnowledgeBase ?? true);
+        setError('');
+        setOpen(true);
     };
+
+    const save = async () => {
+        if (!participants.length || !Number.isSafeInteger(count) || count < 1 || count > 10000) {
+            setError('请选择居民，并填写 1～10000 的每周总机会数');
+            return;
+        }
+        setBusy(true);
+        try {
+            const ok = await onSave({
+                ...defaultMemoCaptureTask,
+                ...task,
+                id: task?.id || undefined,
+                agent: participants[0],
+                agents: participants,
+                randomCount: count,
+                model: model || null,
+                prompt,
+                memoConfig: {
+                    ...(task?.memoConfig || {}),
+                    searchServerId,
+                    enableKnowledgeBase,
+                },
+            });
+            if (ok) {
+                setOpen(false);
+            } else {
+                setError('保存失败，请检查配置');
+            }
+        } catch (e) {
+            setError((e as Error).message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const counts = progress?.captureCounts;
+    const configuredSearchName = searchServers.find(s => s.id === task?.memoConfig?.searchServerId)?.name;
+
     return <>
         <BuiltinPostTaskCard
             task={task || defaultMemoCaptureTask}
@@ -35,8 +92,13 @@ export function MemoCaptureSettings({task, agents, models, progress, running, on
             onToggle={() => {if (task) void onSave({...task, enabled: !task.enabled});}}
             toggleDisabled={busy}
             onRun={() => {if (task) onRun(task.id);}}
-            description={`每周总共 ${task?.randomCount || 3} 次机会，随机分给所选居民。没有新想法可以跳过。`}
+            description={`每周总共 ${task?.randomCount || 3} 次机会，随机分给所选居民。优先联网搜寻外部新知，结合个人知识库提炼有启发、带来源的思考卡片。`}
             details={<>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+                    {configuredSearchName ? `联网检索：${configuredSearchName}` : '联网检索：未配置（仅做个人知识库跨笔记碰撞）'}
+                    {' · '}
+                    {(task?.memoConfig?.enableKnowledgeBase ?? true) ? '已开启知识库对照' : '仅外部新知'}
+                </p>
                 {counts ? (
                     <dl aria-label="本周随手记执行统计" className="mt-2.5 flex flex-wrap gap-1.5 text-[10px] leading-4">
                         <div className="inline-flex items-center gap-2 rounded-md border border-emerald-100 bg-emerald-50/60 px-2 py-1">
@@ -69,6 +131,29 @@ export function MemoCaptureSettings({task, agents, models, progress, running, on
                             <RandomTaskNumberInput ariaLabel="每周总机会数" min={1} max={10000} value={count} onChange={value => setCount(Number(value))} className="h-10"/>
                             <p className="mt-2 text-xs text-slate-500">增加居民不会增加总量。主动跳过也会消耗一次机会。</p>
                         </div>
+                        <div>
+                            <label className="mb-2 block text-sm font-medium text-slate-700">联网搜索服务（优先发现外部新知）</label>
+                            <Select
+                                menuPortal
+                                value={searchServerId}
+                                options={[
+                                    {value: '', label: '不使用联网搜索（仅个人知识库碰撞）'},
+                                    ...searchServers.map(s => ({value: s.id, label: s.name})),
+                                ]}
+                                onChange={setSearchServerId}
+                            />
+                            {!searchServers.length && (
+                                <p className="mt-1.5 text-xs text-amber-700">未检测到已启用的 Tavily 搜索服务，可先在 MCP 设置中启用并刷新工具。</p>
+                            )}
+                        </div>
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                            <Checkbox
+                                checked={enableKnowledgeBase}
+                                onChange={setEnableKnowledgeBase}
+                                label="结合个人知识库对照"
+                                description="读取个人文章、划线批注、图书 AI 导读与旧闪念作为话题锚点，与外部新知跨界连线或反例追问。即使近期未更新笔记，也可直接联网发现新知。"
+                            />
+                        </div>
                         <fieldset>
                             <legend className="mb-2 text-sm font-medium text-slate-700">参与居民</legend>
                             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -89,8 +174,8 @@ export function MemoCaptureSettings({task, agents, models, progress, running, on
                             <Select menuPortal value={model} options={[{value: '', label: '沿用各居民模型'}, ...models]} onChange={setModel}/>
                         </div>
                         <div>
-                            <label htmlFor="capture-prompt" className="mb-2 block text-sm font-medium text-slate-700">补充偏好（可选）</label>
-                            <textarea id="capture-prompt" rows={3} value={prompt} onChange={event => setPrompt(event.target.value)} placeholder="例如：更喜欢具体的小发现，少写抽象感悟。" className="w-full resize-none rounded-lg border border-slate-200 p-3 text-sm text-slate-700 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20"/>
+                            <label htmlFor="capture-prompt" className="mb-2 block text-sm font-medium text-slate-700">关注方向与偏好（可选）</label>
+                            <textarea id="capture-prompt" rows={3} value={prompt} onChange={event => setPrompt(event.target.value)} placeholder="例如：多关注 AI 工程实践、认知心理学反常识案例或产品机制拆解，拒绝泛泛而谈。" className="w-full resize-none rounded-lg border border-slate-200 p-3 text-sm text-slate-700 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20"/>
                         </div>
                         {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
                     </div>

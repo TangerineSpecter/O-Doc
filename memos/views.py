@@ -3,6 +3,7 @@ import logging
 from django.db.models import Q
 from django.db import transaction
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 from system_settings.sync_state import permanent_deletion
@@ -32,11 +33,14 @@ class MemoListView(APIView):
     def get(self, request):
         try:
             keyword = request.GET.get('keyword', '').strip()
+            creator_type = request.GET.get('creator_type', '').strip()
 
             memos = get_current_user_memo_queryset(request)
 
             if keyword:
                 memos = memos.filter(Q(content__icontains=keyword) | Q(tag__icontains=keyword))
+            if creator_type in (Memo.CREATOR_TYPE_USER, Memo.CREATOR_TYPE_AGENT):
+                memos = memos.filter(creator_type=creator_type)
 
             memos = memos.order_by('-is_pinned', '-created_at')
             return success_result(data=MemoSerializer(memos, many=True).data)
@@ -88,6 +92,45 @@ class MemoDeleteView(APIView):
             memo.save()
             RagClient.delete_memo(memo.memo_id)
             return success_result()
+        except Exception as e:
+            return error_result(error=ErrorCode.SYSTEM_ERROR, data=str(e))
+
+
+class MemoBatchDeleteView(APIView):
+    """批量移入回收站接口"""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        raw_ids = request.data.get('memo_ids')
+        if raw_ids is None:
+            raw_ids = request.data.get('memoIds')
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return error_result(error=ErrorCode.PARAM_ERROR, data='请选择要删除的闪念', status=400)
+        ids = []
+        seen = set()
+        for item in raw_ids:
+            if not isinstance(item, str) or not item.strip():
+                return error_result(error=ErrorCode.PARAM_INVALID, data='闪念 ID 格式无效', status=400)
+            value = item.strip()
+            if value not in seen:
+                seen.add(value)
+                ids.append(value)
+        if len(ids) > 500:
+            return error_result(error=ErrorCode.PARAM_ERROR, data='单次最多批量删除 500 条闪念', status=400)
+
+        try:
+            with transaction.atomic():
+                queryset = get_current_user_memo_queryset(request).filter(memo_id__in=ids)
+                deleted_ids = list(queryset.values_list('memo_id', flat=True))
+                if deleted_ids:
+                    queryset.update(is_valid=False, updated_at=timezone.now())
+            for memo_id in deleted_ids:
+                try:
+                    RagClient.delete_memo(memo_id)
+                except Exception:
+                    logger.warning('Failed to delete memo vector during batch delete: memo_id=%s', memo_id)
+            return success_result(data={'deleted_count': len(deleted_ids), 'deleted_ids': deleted_ids})
         except Exception as e:
             return error_result(error=ErrorCode.SYSTEM_ERROR, data=str(e))
 

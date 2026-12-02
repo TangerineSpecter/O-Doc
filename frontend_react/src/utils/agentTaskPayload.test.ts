@@ -23,7 +23,7 @@ for (const {name, value} of scopes) {
 test('task defaults remain unchanged at the request boundary', () => {
     assert.deepEqual(buildAgentTaskPayload({}), {
         id: undefined, model: null, name: '', agent: '', agents: [], executionMode: 'parallel', taskKind: 'custom',
-        mcpToolScope: undefined, publishConfig: undefined, travelConfig: undefined, investmentConfig: undefined, marketConfig: undefined,
+        mcpToolScope: undefined, publishConfig: undefined, travelConfig: undefined, investmentConfig: undefined, marketConfig: undefined, memoConfig: undefined,
         postCollectionIds: [], postCategoryIds: [], trigger: '定时任务', schedule: '', scheduleType: 'daily',
         scheduleMode: 'fixed', randomPeriod: 'daily', randomCount: 1, randomAllocations: [], scheduleTime: '09:00',
         scheduleWeekday: '1', scheduleMonthDay: '1', intervalMinutes: 60, enabled: true, prompt: '',

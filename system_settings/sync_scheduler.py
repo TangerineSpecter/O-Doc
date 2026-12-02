@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from utils.remote_storage import create_sync_manager
 from utils.sync_manager import SyncError, SyncManager
+from utils.sync_policy import is_non_retryable_sync_error
 from .models import SystemSetting
 from .sync_execution import acquire_execution, execution_is_alive, release_execution
 
@@ -113,17 +114,19 @@ def _record_auto_sync_failure(error, interval_minutes):
         if state.get('auto_sync_paused'):
             return state
 
+        non_retryable = is_non_retryable_sync_error(error)
         failures += 1
-        paused = failures >= MAX_AUTO_SYNC_FAILURES
+        paused = non_retryable or failures >= MAX_AUTO_SYNC_FAILURES
         retry_minutes = min(
             max(1, interval_minutes) * (2 ** (failures - 1)),
             MAX_AUTO_SYNC_RETRY_INTERVAL_MINUTES,
         )
+        error_text = str(error)[:2000]
         now = timezone.now()
         state.update({
             'status': 'error',
             'trigger': 'scheduler',
-            'last_error': str(error)[:2000],
+            'last_error': error_text,
             'auto_sync_consecutive_failures': failures,
             'auto_sync_next_retry_at': '' if paused else (now + timedelta(minutes=retry_minutes)).isoformat(),
             'auto_sync_paused': paused,
@@ -144,15 +147,26 @@ def _record_auto_sync_failure(error, interval_minutes):
                     if recipients:
                         from message.models import Notification
 
+                        if non_retryable:
+                            notice_title = '自动同步已暂停，存在版本或格式不兼容'
+                            notice_content = (
+                                f'自动同步遇到需要人工处理的阻断错误，系统已暂停后续自动重试：{error_text[:500]}。'
+                                '请先按提示完成系统升级或前往“设置 > 同步与备份”手动同步处理；'
+                                '处理完成并成功手动同步一次（或保存配置并通过连接测试）后，自动同步将恢复。'
+                            )
+                        else:
+                            notice_title = '自动同步已暂停，需要人工处理'
+                            notice_content = (
+                                f'自动同步已连续失败 {failures} 次，系统已暂停后续自动重试。'
+                                '请检查同步服务器地址、网络和访问权限；修复后在“设置 > 同步与备份”'
+                                '保存配置并通过连接测试，即可恢复自动重试。建议再手动同步一次确认数据已对齐。'
+                            )
+
                         for recipient in recipients:
                             Notification.objects.create(
                                 user=recipient,
-                                title='自动同步已暂停，需要人工处理',
-                                content=(
-                                    f'自动同步已连续失败 {failures} 次，系统已暂停后续自动重试。'
-                                    '请检查同步服务器地址、网络和访问权限；修复后在“设置 > 同步与备份”'
-                                    '保存配置并通过连接测试，即可恢复自动重试。建议再手动同步一次确认数据已对齐。'
-                                ),
+                                title=notice_title,
+                                content=notice_content,
                                 type='warning',
                                 link='/settings',
                             )
@@ -596,7 +610,14 @@ class WebDavAutoSyncScheduler:
                 exc,
                 self._parse_interval_minutes(config.get('interval', 30)),
             )
-            if failure_state.get('auto_sync_consecutive_failures') == 1:
+            if failure_state.get('auto_sync_paused'):
+                logger.warning(
+                    'WebDAV auto sync paused (%s); consecutive failures=%s, error=%s',
+                    type(exc).__name__,
+                    failure_state.get('auto_sync_consecutive_failures', 0),
+                    failure_state.get('last_error', ''),
+                )
+            elif failure_state.get('auto_sync_consecutive_failures') == 1:
                 logger.exception('WebDAV auto sync failed; retry scheduled for %s', failure_state.get('auto_sync_next_retry_at'))
             else:
                 logger.warning(

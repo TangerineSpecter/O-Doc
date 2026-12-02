@@ -467,7 +467,7 @@ export const AgentSettings = ({
                             builtinCookingTask, builtinAlchemyTask, builtinBlacksmithTask, builtinExplorationTask, builtinMarketTask]}
                         runningTaskId={runningTaskId}
                         onConfigure={openEditTaskModal} onToggle={toggleTaskEnabled} onRun={runTaskNow} onPreview={setPreviewTask}
-                        memo={<MemoCaptureSettings models={modelOptions} task={tasks.find(task => task.taskKind === 'memo_capture')} agents={agents} progress={progressByTask[tasks.find(task => task.taskKind === 'memo_capture')?.id || '']} running={runningTaskId === tasks.find(task => task.taskKind === 'memo_capture')?.id} onSave={onSaveTask} onRun={runTaskNow}/>}
+                        memo={<MemoCaptureSettings models={modelOptions} mcpServers={mcpServers} task={tasks.find(task => task.taskKind === 'memo_capture')} agents={agents} progress={progressByTask[tasks.find(task => task.taskKind === 'memo_capture')?.id || '']} running={runningTaskId === tasks.find(task => task.taskKind === 'memo_capture')?.id} onSave={onSaveTask} onRun={runTaskNow}/>}
                     />
 
                     {/* 自定义计划任务分组 */}

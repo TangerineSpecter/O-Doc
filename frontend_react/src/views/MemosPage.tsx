@@ -2,6 +2,7 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import remarkGfm from 'remark-gfm';
 import {
     Bot,
+    CheckSquare,
     Hash,
     Inbox,
     List,
@@ -12,12 +13,14 @@ import {
     Shuffle,
     Sparkles,
     ArchiveRestore,
+    Trash2,
     User,
     Users,
+    X,
 } from 'lucide-react';
 import {useNavigate} from 'react-router-dom';
-import {createMemo, deleteMemo, getMemoKnowledgeGraph, getMemoList, syncMemoVectors, updateMemo} from '../api/memo';
-import type {CreateMemoParams, MemoItem, MemoKnowledgeGraph, MemoGraphNode} from '../types/api/memo';
+import {batchDeleteMemos, createMemo, deleteMemo, getMemoKnowledgeGraph, getMemoList, syncMemoVectors, updateMemo} from '../api/memo';
+import type {CreateMemoParams, MemoItem, MemoKnowledgeGraph, MemoGraphNode, MemoSource} from '../types/api/memo';
 import {Select, type SelectOption} from '../components/common/Select';
 import {CodeBlock} from '../components/Article/MarkdownElements';
 import ConfirmationModal from '../components/common/ConfirmationModal';
@@ -30,69 +33,14 @@ import MemosSidebar from '../components/Memos/MemosSidebar';
 import RandomWalkModal from '../components/Memos/RandomWalkModal';
 import MemoCollision from '../components/Memos/MemoCollision';
 import PageLoading from '../components/common/PageLoading';
-
-interface MemoCreator {
-    key: string;
-    name: string;
-    isAgent: boolean;
-    creatorType: 'agent' | 'user';
-    creatorId: string;
-}
+import {useMemoBatchSelection} from '../hooks/useMemoBatchSelection';
+import {getMemoCreatorMeta, matchesCreatorScope, type MemoCreatorMeta, type MemoCreatorScope} from '../utils/memoFilter';
 
 interface MemoCreatorOption extends SelectOption<string> {
     creatorType?: 'agent' | 'user';
     creatorId?: string;
     creatorName?: string;
 }
-
-const getMemoCreator = (memo: MemoItem): MemoCreator => {
-    const source = memo as MemoItem & {
-        agentName?: string;
-        agent_name?: string;
-        agent?: { name?: string };
-        authorType?: 'agent' | 'user';
-        creator_type?: 'agent' | 'user';
-        creator_id?: string;
-        creator_name?: string;
-        createdByType?: 'agent' | 'user';
-        createdByName?: string;
-        user_id?: string;
-        user_name?: string;
-        authorName?: string;
-    };
-    const creatorType = source.creatorType || source.creator_type;
-    const agentName = source.creatorName
-        || source.creator_name
-        || source.agentName
-        || source.agent_name
-        || source.agent?.name;
-    const isAgent = creatorType === 'agent'
-        || Boolean(agentName)
-        || source.authorType === 'agent'
-        || source.createdByType === 'agent';
-    const creatorId = source.creatorId
-        || source.creator_id
-        || (isAgent ? '' : source.userId || source.user_id || '');
-    const name = isAgent
-        ? agentName || creatorId || 'Agent'
-        : source.userName
-            || source.user_name
-            || source.authorName
-            || source.createdByName
-            || source.creatorName
-            || source.creator_name
-            || creatorId
-            || '未知账号';
-
-    const type = isAgent ? 'agent' : 'user';
-    return {
-        key: `${type}:${creatorId || `name:${name}`}`,
-        name,
-        isAgent,
-        creatorType: type,
-        creatorId,
-    };
-};
 
 const remarkSoftLineBreaks = () => {
     const visit = (node: any) => {
@@ -131,9 +79,11 @@ export default function MemosPage() {
     const [tag, setTag] = useState('');
     const [keyword, setKeyword] = useState('');
     const [selectedTag, setSelectedTag] = useState('');
+    const [creatorScope, setCreatorScope] = useState<MemoCreatorScope>('all');
     const [selectedCreator, setSelectedCreator] = useState('');
     const [selectedCreatorSnapshot, setSelectedCreatorSnapshot] = useState<MemoCreatorOption | null>(null);
     const [deleteId, setDeleteId] = useState<string | null>(null);
+    const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
     const [sharingMemo, setSharingMemo] = useState<MemoItem | null>(null);
     const [editingMemo, setEditingMemo] = useState<MemoItem | null>(null);
     const [editContent, setEditContent] = useState('');
@@ -165,20 +115,48 @@ export default function MemosPage() {
         });
     };
 
-    const creatorFilterOptions = useMemo(() => {
-        const creators = new Map<string, {creator: MemoCreator; count: number}>();
+    const scopeCounts = useMemo(() => {
+        let user = 0;
+        let agent = 0;
         memos.forEach(memo => {
-            const creator = getMemoCreator(memo);
+            if (getMemoCreatorMeta(memo).isAgent) {
+                agent += 1;
+            } else {
+                user += 1;
+            }
+        });
+        return {all: memos.length, user, agent};
+    }, [memos]);
+
+    const scopeFilteredMemos = useMemo(
+        () => memos.filter(memo => matchesCreatorScope(memo, creatorScope)),
+        [memos, creatorScope],
+    );
+
+    const creatorFilterOptions = useMemo(() => {
+        const creators = new Map<string, {creator: MemoCreatorMeta; count: number}>();
+        scopeFilteredMemos.forEach(memo => {
+            const creator = getMemoCreatorMeta(memo);
             const current = creators.get(creator.key);
             creators.set(creator.key, {creator, count: (current?.count || 0) + 1});
         });
 
+        const allLabel = creatorScope === 'agent'
+            ? '全部 Agent'
+            : creatorScope === 'user'
+                ? '我的闪念'
+                : '全部创建人';
+
         const options: MemoCreatorOption[] = [
             {
                 value: '',
-                label: '全部创建人',
-                description: `${memos.length} 条闪念`,
-                icon: <Users className="h-4 w-4 text-slate-500" />,
+                label: allLabel,
+                description: `${scopeFilteredMemos.length} 条闪念`,
+                icon: creatorScope === 'agent'
+                    ? <Bot className="h-4 w-4 text-emerald-600" />
+                    : creatorScope === 'user'
+                        ? <User className="h-4 w-4 text-blue-600" />
+                        : <Users className="h-4 w-4 text-slate-500" />,
             },
             ...Array.from(creators.values())
                 .sort((left, right) => Number(left.creator.isAgent) - Number(right.creator.isAgent)
@@ -201,17 +179,31 @@ export default function MemosPage() {
         }
 
         return options;
-    }, [memos, selectedCreator, selectedCreatorSnapshot]);
+    }, [scopeFilteredMemos, creatorScope, selectedCreator, selectedCreatorSnapshot]);
     const creatorFilteredMemos = useMemo(() => (
         selectedCreator
-            ? memos.filter(memo => getMemoCreator(memo).key === selectedCreator)
-            : memos
-    ), [memos, selectedCreator]);
+            ? scopeFilteredMemos.filter(memo => getMemoCreatorMeta(memo).key === selectedCreator)
+            : scopeFilteredMemos
+    ), [scopeFilteredMemos, selectedCreator]);
     const visibleMemos = useMemo(() => (
         selectedTag
             ? creatorFilteredMemos.filter(memo => memo.tag === selectedTag || memo.tag.startsWith(`${selectedTag}/`))
             : creatorFilteredMemos
     ), [creatorFilteredMemos, selectedTag]);
+    const validMemoIds = useMemo(() => memos.map(memo => memo.memoId), [memos]);
+    const visibleMemoIds = useMemo(() => visibleMemos.map(memo => memo.memoId), [visibleMemos]);
+    const {
+        batchMode,
+        selectedIds,
+        selectedCount,
+        allVisibleSelected,
+        batchDeleting,
+        setBatchDeleting,
+        enterBatchMode,
+        exitBatchMode,
+        toggleSelect,
+        toggleSelectAllVisible,
+    } = useMemoBatchSelection(visibleMemoIds, validMemoIds);
     const pinnedMemos = useMemo(() => visibleMemos.filter(memo => memo.isPinned), [visibleMemos]);
     const unpinnedMemos = useMemo(() => visibleMemos.filter(memo => !memo.isPinned), [visibleMemos]);
     const tagCount = useMemo(() => new Set(creatorFilteredMemos.map(memo => memo.tag.trim()).filter(Boolean)).size, [creatorFilteredMemos]);
@@ -236,12 +228,13 @@ export default function MemosPage() {
     const totalCharacters = useMemo(() => visibleMemos.reduce((total, memo) => total + memo.content.length, 0), [visibleMemos]);
     const latestMemoTime = visibleMemos[0]?.createdAt ? formatDate(visibleMemos[0].createdAt) : '暂无记录';
     const visibleGraphData = useMemo(() => {
-        if (!graphData || !selectedCreator) return graphData;
+        if (!graphData || (!selectedCreator && creatorScope === 'all')) return graphData;
 
         const memoNodes = graphData.nodes.filter(node => (
             node.category === 'memo'
             && node.memo
-            && getMemoCreator(node.memo).key === selectedCreator
+            && matchesCreatorScope(node.memo, creatorScope)
+            && (!selectedCreator || getMemoCreatorMeta(node.memo).key === selectedCreator)
         ));
         const memoIds = new Set(memoNodes.map(node => node.id));
         const tagLinks = graphData.links.filter(link => link.relation === '标签' && memoIds.has(link.source));
@@ -279,7 +272,7 @@ export default function MemosPage() {
                 semanticLinkCount: semanticLinks.length,
             },
         };
-    }, [graphData, selectedCreator]);
+    }, [graphData, creatorScope, selectedCreator]);
     const visibleSelectedGraphNode = selectedGraphNode
         ? visibleGraphData?.nodes.find(node => node.id === selectedGraphNode.id) || null
         : null;
@@ -303,7 +296,7 @@ export default function MemosPage() {
             const data = await getMemoKnowledgeGraph({
                 keyword: normalizedKeyword || undefined,
                 tag: selectedTag || undefined,
-                creator_type: selectedCreatorSnapshot?.creatorType,
+                creator_type: selectedCreatorSnapshot?.creatorType || (creatorScope === 'all' ? undefined : creatorScope),
                 creator_id: selectedCreatorSnapshot?.creatorId || undefined,
                 creator_name: selectedCreatorSnapshot?.creatorType === 'agent' && !selectedCreatorSnapshot.creatorId
                     ? selectedCreatorSnapshot.creatorName
@@ -382,7 +375,7 @@ export default function MemosPage() {
             fetchKnowledgeGraph();
         }, 220);
         return () => window.clearTimeout(timer);
-    }, [viewMode, keyword, selectedTag, selectedCreator]);
+    }, [viewMode, keyword, selectedTag, creatorScope, selectedCreator]);
 
     const handleCreate = async (e?: React.FormEvent) => {
         e?.preventDefault();
@@ -450,8 +443,39 @@ export default function MemosPage() {
         }
     };
 
-    const getMemoAuthorMeta = (memo: MemoItem) => {
-        const {name, isAgent} = getMemoCreator(memo);
+    const confirmBatchDelete = async () => {
+        const ids = Array.from(selectedIds);
+        if (!ids.length || batchDeleting) return;
+        setBatchDeleting(true);
+        try {
+            const result = await batchDeleteMemos(ids);
+            const deletedSet = new Set(result.deletedIds?.length ? result.deletedIds : ids);
+            setMemos(prev => prev.filter(item => !deletedSet.has(item.memoId)));
+            setBatchConfirmOpen(false);
+            exitBatchMode();
+            if (viewMode === 'graph') {
+                fetchKnowledgeGraph();
+            }
+            showToast(`已将 ${result.deletedCount || deletedSet.size} 条闪念移入回收站`, 'success');
+        } catch (error) {
+            console.error('Failed to batch delete memos', error);
+            showToast('批量删除失败', 'error');
+        } finally {
+            setBatchDeleting(false);
+        }
+    };
+
+    const handleSelectMemoSource = (source: MemoSource) => {
+        const target = source.id ? memos.find(item => item.memoId === source.id) : undefined;
+        if (target) {
+            openEditModal(target);
+            return;
+        }
+        showToast('关联的原闪念不在当前列表中（可能已删除）', 'info');
+    };
+
+    const getMemoAuthorMetaForCard = (memo: MemoItem) => {
+        const {name, isAgent} = getMemoCreatorMeta(memo);
         return {name, isAgent};
     };
 
@@ -660,6 +684,10 @@ export default function MemosPage() {
                 key={memo.memoId}
                 memo={memo}
                 isPinnedSection={isPinnedSection}
+                batchMode={batchMode}
+                selected={selectedIds.has(memo.memoId)}
+                onToggleSelect={toggleSelect}
+                onSelectMemoSource={handleSelectMemoSource}
                 markdownComponents={markdownComponents}
                 remarkPlugins={[remarkSoftLineBreaks, remarkGfm]}
                 onEdit={openEditModal}
@@ -668,7 +696,7 @@ export default function MemosPage() {
                 onDelete={setDeleteId}
                 formatDate={formatDate}
                 renderTagLabel={renderTagLabel}
-                getMemoAuthorMeta={getMemoAuthorMeta}
+                getMemoAuthorMeta={getMemoAuthorMetaForCard}
             />
         );
     };
@@ -685,7 +713,19 @@ export default function MemosPage() {
                 type="danger"
             />
 
-            {sharingMemo && <MemoShareModal memo={sharingMemo} author={getMemoCreator(sharingMemo).name} onClose={() => setSharingMemo(null)} />}
+            <ConfirmationModal
+                isOpen={batchConfirmOpen}
+                onClose={() => {
+                    if (!batchDeleting) setBatchConfirmOpen(false);
+                }}
+                onConfirm={confirmBatchDelete}
+                title={`批量删除 ${selectedCount} 条闪念`}
+                description={`确认将选中的 ${selectedCount} 条闪念移入回收站？你可以之后在回收站中恢复。`}
+                confirmText={batchDeleting ? '删除中...' : '移入回收站'}
+                type="danger"
+            />
+
+            {sharingMemo && <MemoShareModal memo={sharingMemo} author={getMemoCreatorMeta(sharingMemo).name} onClose={() => setSharingMemo(null)} />}
 
             {editingMemo && (
                 <MemoEditModal
@@ -813,35 +853,128 @@ export default function MemosPage() {
                         </div>
                     </form>
 
-                    {/* 视图模式切换 */}
-                    <div className="mt-4 border-t border-slate-100 pt-3.5">
-                        {/* 模式切换：移动端等宽两栏 50%/50%，桌面端自适应 */}
-                        <div className="grid grid-cols-2 w-full sm:w-auto sm:inline-flex rounded-xl bg-slate-100 p-1">
-                            <button
-                                type="button"
-                                onClick={() => setViewMode('feed')}
-                                className={`flex items-center justify-center gap-1.5 rounded-lg py-2 px-4 text-xs sm:text-sm font-semibold transition ${
-                                    viewMode === 'feed'
-                                        ? 'bg-orange-500 text-white shadow-sm shadow-orange-500/20'
-                                        : 'text-slate-600 hover:text-slate-900'
-                                }`}
+                    {/* 视图模式、来源筛选与批量管理 */}
+                    <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-3.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                            {/* 模式切换：移动端等宽两栏 50%/50%，桌面端自适应 */}
+                            <div className="grid grid-cols-2 w-full sm:w-auto sm:inline-flex rounded-xl bg-slate-100 p-1">
+                                <button
+                                    type="button"
+                                    onClick={() => setViewMode('feed')}
+                                    className={`flex items-center justify-center gap-1.5 rounded-lg py-2 px-4 text-xs sm:text-sm font-semibold transition ${
+                                        viewMode === 'feed'
+                                            ? 'bg-orange-500 text-white shadow-sm shadow-orange-500/20'
+                                            : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                >
+                                    <List className="h-4 w-4" />
+                                    <span>信息流</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        exitBatchMode();
+                                        setViewMode('graph');
+                                    }}
+                                    className={`flex items-center justify-center gap-1.5 rounded-lg py-2 px-4 text-xs sm:text-sm font-semibold transition ${
+                                        viewMode === 'graph'
+                                            ? 'bg-orange-500 text-white shadow-sm shadow-orange-500/20'
+                                            : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                >
+                                    <Network className="h-4 w-4" />
+                                    <span>知识图谱</span>
+                                </button>
+                            </div>
+
+                            {/* 来源快捷筛选：全部 / 我的 / Agent */}
+                            <div
+                                role="tablist"
+                                aria-label="按来源筛选闪念"
+                                className="inline-flex w-full sm:w-auto rounded-xl bg-slate-100 p-1"
                             >
-                                <List className="h-4 w-4" />
-                                <span>信息流</span>
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setViewMode('graph')}
-                                className={`flex items-center justify-center gap-1.5 rounded-lg py-2 px-4 text-xs sm:text-sm font-semibold transition ${
-                                    viewMode === 'graph'
-                                        ? 'bg-orange-500 text-white shadow-sm shadow-orange-500/20'
-                                        : 'text-slate-600 hover:text-slate-900'
-                                }`}
-                            >
-                                <Network className="h-4 w-4" />
-                                <span>知识图谱</span>
-                            </button>
+                                {(
+                                    [
+                                        {key: 'all', label: '全部', count: scopeCounts.all},
+                                        {key: 'user', label: '我的', count: scopeCounts.user},
+                                        {key: 'agent', label: 'Agent', count: scopeCounts.agent},
+                                    ] as const
+                                ).map(item => (
+                                    <button
+                                        key={item.key}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={creatorScope === item.key}
+                                        onClick={() => {
+                                            setCreatorScope(item.key);
+                                            setSelectedCreator('');
+                                            setSelectedCreatorSnapshot(null);
+                                        }}
+                                        className={`flex flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                                            creatorScope === item.key
+                                                ? 'bg-white text-orange-600 shadow-sm'
+                                                : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                    >
+                                        <span>{item.label}</span>
+                                        <span className={`tabular-nums text-[11px] ${
+                                            creatorScope === item.key ? 'text-orange-500' : 'text-slate-400'
+                                        }`}>
+                                            {item.count}
+                                        </span>
+                                    </button>
+                                ))}
+                            </div>
                         </div>
+
+                        {viewMode === 'feed' && (
+                            <div className="flex flex-wrap items-center gap-2">
+                                {batchMode ? (
+                                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-orange-200 bg-orange-50/70 px-2.5 py-1.5">
+                                        <button
+                                            type="button"
+                                            disabled={visibleMemoIds.length === 0 || batchDeleting}
+                                            onClick={toggleSelectAllVisible}
+                                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition hover:border-orange-300 hover:text-orange-700 disabled:opacity-50"
+                                        >
+                                            <CheckSquare className="h-3.5 w-3.5" />
+                                            <span>{allVisibleSelected ? '取消全选' : `全选当前 (${visibleMemoIds.length})`}</span>
+                                        </button>
+                                        <span className="px-1 text-xs font-medium text-slate-600">
+                                            已选 <strong className="tabular-nums text-orange-700">{selectedCount}</strong> 条
+                                        </span>
+                                        <button
+                                            type="button"
+                                            disabled={selectedCount === 0 || batchDeleting}
+                                            onClick={() => setBatchConfirmOpen(true)}
+                                            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white shadow-sm transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-45"
+                                        >
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                            <span>移入回收站</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={batchDeleting}
+                                            onClick={exitBatchMode}
+                                            className="inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-slate-600 transition hover:bg-white hover:text-slate-900"
+                                        >
+                                            <X className="h-3.5 w-3.5" />
+                                            <span>完成</span>
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <button
+                                        type="button"
+                                        disabled={visibleMemos.length === 0}
+                                        onClick={enterBatchMode}
+                                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 transition hover:border-orange-200 hover:text-orange-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                    >
+                                        <CheckSquare className="h-3.5 w-3.5" />
+                                        <span>批量管理</span>
+                                    </button>
+                                )}
+                            </div>
+                        )}
                     </div>
 
                     {/* 移动端横向滑动标签栏 (在 feed 模式下可见) */}
@@ -907,7 +1040,7 @@ export default function MemosPage() {
                             onEditMemo={openEditModal}
                             formatDate={formatDate}
                             renderTagLabel={renderTagLabel}
-                            getMemoAuthorMeta={getMemoAuthorMeta}
+                            getMemoAuthorMeta={getMemoAuthorMetaForCard}
                         />
                     </section>
                 ) : (
@@ -935,8 +1068,8 @@ export default function MemosPage() {
                                     <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-xl border border-orange-200 bg-orange-50 text-orange-600">
                                         <Sparkles className="h-7 w-7"/>
                                     </div>
-                                    <p className="font-semibold text-slate-800">{normalizedKeyword || selectedTag || selectedCreator ? '没有找到相关碎片' : '这里还没有碎片'}</p>
-                                    <p className="mt-1 text-sm text-slate-400">{normalizedKeyword || selectedTag || selectedCreator ? '换个关键词、标签或创建人，或者记录一条新的。' : '写下第一条，它会自然落到焦点流里。'}</p>
+                                    <p className="font-semibold text-slate-800">{normalizedKeyword || selectedTag || selectedCreator || creatorScope !== 'all' ? '没有找到相关碎片' : '这里还没有碎片'}</p>
+                                    <p className="mt-1 text-sm text-slate-400">{normalizedKeyword || selectedTag || selectedCreator || creatorScope !== 'all' ? '换个关键词、标签或来源筛选，或者记录一条新的。' : '写下第一条，它会自然落到焦点流里。'}</p>
                                 </div>
                             ) : (
                                 <div className="space-y-6 animate-in fade-in duration-200">

@@ -214,7 +214,7 @@ class CaptureTests(CaptureFixture):
         skip_capture('three','alice',self.agent,'没想法')
         self.assertEqual(Memo.objects.count(), 1)
         self.assertEqual(MemoCapture.objects.count(), 3)
-        with self.assertRaises(ValueError): commit_capture('four','alice',self.agent,{'content':'字'*301})
+        with self.assertRaises(ValueError): commit_capture('four','alice',self.agent,{'content':'字'*501})
 
     def test_global_plan_does_not_scale_with_residents(self):
         others = [Agent.objects.create(name=f'居民{i}') for i in range(20)]
@@ -339,10 +339,33 @@ class ExecutionTests(SproutFixture):
 class CaptureRunnerTests(CaptureFixture):
     def setUp(self):
         super().setUp()
+        from anthology.models import Anthology
+        from article.models import Article
         from system_settings.models import AIProvider, AIModel
         provider = AIProvider.objects.create(name='capture-fixture', type='OpenAi', base_url='https://example.invalid')
         self.agent.model = AIModel.objects.create(provider=provider, name='fixture', type='chat')
         self.agent.save(update_fields=['model'])
+        self.coll = Anthology.objects.create(title='个人笔记', user_id='alice', type='article')
+        self.article_a = Article.objects.create(
+            title='检索与上下文窗口',
+            content='RAG 切块过小时会丢失边界语义，切块过大又会混入无关噪音。',
+            coll_id=self.coll.coll_id,
+            author='alice',
+        )
+        self.article_b = Article.objects.create(
+            title='渐进式总结的衰减边界',
+            content='当旧笔记不再被回顾和淘汰时，语义索引的信噪比会逐渐下降。',
+            coll_id=self.coll.coll_id,
+            author='alice',
+        )
+
+    def _valid_kb_payload(self, content='当 RAG 切块过大混入相似干扰项时，检索准确率下降与渐进式淘汰旧笔记之间存在直接张力。', tag='AI/检索'):
+        return json.dumps({
+            'skip': False,
+            'content': content,
+            'tag': tag,
+            'kb_refs': [f'article:{self.article_a.article_id}'],
+        })
 
     def restore_during_capture(self, scheduled=False, skip=False):
         from utils.sync_manager import SyncManager
@@ -361,8 +384,8 @@ class CaptureRunnerTests(CaptureFixture):
             data=manager.build_snapshot_data()
             # The snapshot contains this same running record; existence alone is insufficient.
             manager.apply_snapshot_data(data,manager.build_snapshot_meta(data_list=data))
-            return json.dumps({'skip': skip, 'reason': '没有新想法', 'content': '恢复前的结果不能写入'})
-        with patch('system_settings.agent_world.memory.recall.memory_context',return_value=''), patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',side_effect=restore), patch('memos.capture.schedule_memo_vector_sync'):
+            return json.dumps({'skip': skip, 'reason': '没有新想法', 'content': '恢复前的结果不能写入，而且这段文本超过了二十个字符限制', 'kb_refs': [f'article:{self.article_a.article_id}']})
+        with patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',side_effect=restore), patch('memos.capture.schedule_memo_vector_sync'):
             record=run_capture(self.task,'定时任务' if scheduled else '手动执行',[self.agent],context if scheduled else None)
         self.assertEqual(record.status,'failed')
         record.refresh_from_db()
@@ -385,8 +408,8 @@ class CaptureRunnerTests(CaptureFixture):
         from system_settings.models import AgentExecutionLease
         def revoked(*args, **kwargs):
             AgentExecutionLease.objects.filter(agent=self.agent).update(token='revoked')
-            return json.dumps({'skip':False,'content':'不能提交这个结果'})
-        with patch('system_settings.agent_world.memory.recall.memory_context',return_value=''), patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',side_effect=revoked):
+            return self._valid_kb_payload('不能提交这个已经超过二十个字符的撤销执行结果。')
+        with patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',side_effect=revoked):
             record=run_capture(self.task,'手动执行',[self.agent])
         self.assertEqual(record.status,'failed')
         self.assertFalse(MemoCapture.objects.exists())
@@ -408,11 +431,11 @@ class CaptureRunnerTests(CaptureFixture):
         task.refresh_from_db()
         self.assertFalse(AgentTaskSerializer(task).data['enabled'])
 
-    def test_restored_receipt_prevents_duplicate_creation(self):
+    def test_restored_receipt_prevents_duplicate_creation_and_syncs_sources(self):
         from utils.sync_manager import SyncManager
         from system_settings.agent_world.memo_capture import run_capture
         context={'plan_id':'week','slot':0}
-        with patch('system_settings.agent_world.memory.recall.memory_context',return_value=''), patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',return_value=json.dumps({'skip':False,'content':'值得记录的真实问题'})), patch('memos.capture.schedule_memo_vector_sync'):
+        with patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',return_value=self._valid_kb_payload()), patch('memos.capture.schedule_memo_vector_sync'):
             run_capture(self.task,'定时任务',[self.agent],context)
         manager=SyncManager()
         data=manager.build_snapshot_data()
@@ -423,12 +446,16 @@ class CaptureRunnerTests(CaptureFixture):
             run_capture(AgentTask.objects.get(pk=self.task.pk),'定时任务',[self.agent],context)
         model.assert_not_called()
         self.assertEqual(Memo.objects.count(),1)
+        memo = Memo.objects.get()
+        self.assertEqual(len(memo.sources), 1)
+        self.assertEqual(memo.sources[0]['kind'], 'article')
+        self.assertEqual(memo.sources[0]['id'], self.article_a.article_id)
         self.assertEqual(MemoCapture.objects.count(),1)
 
     def test_runner_retry_uses_receipt_without_model(self):
         from system_settings.agent_world.memo_capture import run_capture
         context={'plan_id':'week','slot':0}
-        with patch('system_settings.agent_world.memory.recall.memory_context',return_value='真实事实'), patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',return_value=json.dumps({'skip':False,'content':'一个有意思的具体观察','tag':'随想/生活'})) as model, patch('memos.capture.schedule_memo_vector_sync'):
+        with patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',return_value=self._valid_kb_payload()) as model, patch('memos.capture.schedule_memo_vector_sync'):
             first=run_capture(self.task,'定时任务',[self.agent],context)
             second=run_capture(self.task,'定时任务',[self.agent],context)
         self.assertEqual(first.status,'success')
@@ -439,8 +466,176 @@ class CaptureRunnerTests(CaptureFixture):
 
     def test_runner_voluntary_skip_is_success_without_memo(self):
         from system_settings.agent_world.memo_capture import run_capture
-        with patch('system_settings.agent_world.memory.recall.memory_context',return_value=''), patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',return_value=json.dumps({'skip':True,'reason':'没有新的观察'})):
+        with patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model',return_value={}), patch('system_settings.decision.routing.complete',return_value=json.dumps({'skip':True,'reason':'没有新的观察'})):
             record=run_capture(self.task,'定时任务',[self.agent],{'plan_id':'week','slot':0})
         self.assertEqual(record.status,'success')
         self.assertEqual(record.agent_runs[0]['captureOutcome'],'skipped')
         self.assertFalse(Memo.objects.exists())
+
+    def test_web_discovery_two_step_pipeline_and_whitelist_filtering(self):
+        from system_settings.agent_world.memo_capture import run_capture
+        from system_settings.models import MCPServer
+        server = MCPServer.objects.create(
+            name='Tavily',
+            enabled=True,
+            transport='streamableHttp',
+            tools=[{'name': 'tavily_search', 'enabled': True}],
+        )
+        self.task.memo_config = {'owner_id': 'alice', 'search_server_id': str(server.pk), 'enable_knowledge_base': True}
+        self.task.save(update_fields=['memo_config'])
+
+        outputs = [
+            json.dumps({'skip': False, 'queries': [{'query': 'contextual retrieval chunk boundary', 'mode': 'topic'}]}),
+            json.dumps({
+                'skip': False,
+                'content': 'Anthropic 评测表明，RAG 检索召回下降往往不是因为上下文长度本身，而是高相似干扰片段密度过高，这直接验证了切块过细时的上下文断裂风险。',
+                'tag': 'AI/检索',
+                'source_urls': ['https://example.com/retrieval-study', 'https://hallucinated.invalid/fake'],
+                'kb_refs': [f'article:{self.article_a.article_id}', 'article:nonexistent'],
+            }),
+        ]
+        search_results = [{
+            'url': 'https://example.com/retrieval-study',
+            'title': 'Contextual Retrieval Study',
+            'summary': 'Retrieval accuracy drops as distractor density rises.',
+            'published_at': None,
+        }]
+        with patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model', return_value={}), \
+             patch('system_settings.decision.routing.complete', side_effect=outputs), \
+             patch('system_settings.agent_world.publish_search.search', return_value=search_results), \
+             patch('memos.capture.schedule_memo_vector_sync'):
+            record = run_capture(self.task, '手动执行', [self.agent])
+
+        self.assertEqual(record.status, 'success')
+        memo = Memo.objects.get()
+        self.assertEqual(len(memo.sources), 2)
+        self.assertEqual(memo.sources[0]['kind'], 'web')
+        self.assertEqual(memo.sources[0]['url'], 'https://example.com/retrieval-study')
+        self.assertEqual(memo.sources[1]['kind'], 'article')
+        self.assertEqual(memo.sources[1]['id'], self.article_a.article_id)
+
+    def test_skips_without_model_when_neither_search_nor_enough_kb_exists(self):
+        from system_settings.agent_world.memo_capture import run_capture
+        self.article_a.delete()
+        self.article_b.delete()
+        with patch('system_settings.decision.routing.complete') as model:
+            record = run_capture(self.task, '手动执行', [self.agent])
+        model.assert_not_called()
+        self.assertEqual(record.status, 'success')
+        self.assertEqual(record.agent_runs[0]['captureOutcome'], 'skipped')
+        self.assertFalse(Memo.objects.exists())
+
+    def test_cross_agent_dedup_prevents_duplicate_idea(self):
+        from system_settings.agent_world.memo_capture import run_capture
+        other = Agent.objects.create(name='另一位居民')
+        text = '当 RAG 切块过大混入相似干扰项时，检索准确率下降与渐进式淘汰旧笔记之间存在直接张力。'
+        Memo.objects.create(user_id='alice', creator_type='agent', creator_id=str(other.pk), creator_name=other.name, content=text)
+        with patch('system_settings.agent_world.memo_capture.AIService.get_client_config_for_model', return_value={}), \
+             patch('system_settings.decision.routing.complete', return_value=self._valid_kb_payload(text)), \
+             patch('memos.capture.schedule_memo_vector_sync'):
+            record = run_capture(self.task, '手动执行', [self.agent])
+        self.assertEqual(record.status, 'success')
+        self.assertEqual(record.agent_runs[0]['captureOutcome'], 'skipped')
+        self.assertEqual(Memo.objects.count(), 1)
+
+    def test_memo_config_serializer_validates_search_server_and_kb_toggle(self):
+        from system_settings.models import MCPServer
+        from user.models import UserProfile
+        user = User.objects.create_user(username='alice-cfg')
+        UserProfile.objects.create(user=user, userid='alice')
+        server = MCPServer.objects.create(
+            name='Tavily',
+            enabled=True,
+            transport='streamableHttp',
+            tools=[{'name': 'tavily_search', 'enabled': True}],
+        )
+        client = APIClient()
+        client.force_authenticate(user)
+        url = f'/api/settings/agent-tasks/{self.task.pk}/'
+        payload = dict(AgentTaskSerializer(self.task).data)
+        res = client.put(url, {
+            **payload,
+            'memo_config': {'search_server_id': str(server.pk), 'enable_knowledge_base': False},
+        }, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.memo_config['search_server_id'], str(server.pk))
+        self.assertFalse(self.task.memo_config['enable_knowledge_base'])
+
+        bad = client.put(url, {
+            **payload,
+            'memo_config': {'search_server_id': 'missing-server', 'enable_knowledge_base': True},
+        }, format='json')
+        self.assertEqual(bad.status_code, 400)
+
+
+class MemoBatchDeleteAndFilterTests(TestCase):
+    def setUp(self):
+        from user.models import UserProfile
+        self.alice = User.objects.create_user(username='alice')
+        UserProfile.objects.create(user=self.alice, userid='alice')
+        self.bob = User.objects.create_user(username='bob')
+        UserProfile.objects.create(user=self.bob, userid='bob')
+        self.m_user = Memo.objects.create(
+            user_id='alice', creator_type='user', creator_id='alice', content='我的笔记', tag='笔记',
+        )
+        self.m_agent_1 = Memo.objects.create(
+            user_id='alice', creator_type='agent', creator_id='a1', creator_name='菲伦',
+            content='Agent 启发 1', sources=[{'kind': 'web', 'title': '例文', 'url': 'https://example.com/1'}],
+        )
+        self.m_agent_2 = Memo.objects.create(
+            user_id='alice', creator_type='agent', creator_id='a2', creator_name='海梦',
+            content='Agent 启发 2',
+        )
+        self.m_bob = Memo.objects.create(
+            user_id='bob', creator_type='agent', creator_id='a1', creator_name='菲伦', content='他人闪念',
+        )
+
+    def test_list_supports_creator_type_filter_and_exposes_sources(self):
+        client = APIClient()
+        client.force_authenticate(self.alice)
+        agent_res = client.get('/api/memo/list?creator_type=agent')
+        self.assertEqual(agent_res.status_code, 200)
+        ids = {row['memo_id'] for row in agent_res.data['data']}
+        self.assertEqual(ids, {self.m_agent_1.memo_id, self.m_agent_2.memo_id})
+        row_1 = next(row for row in agent_res.data['data'] if row['memo_id'] == self.m_agent_1.memo_id)
+        self.assertEqual(row_1['sources'][0]['url'], 'https://example.com/1')
+
+        user_res = client.get('/api/memo/list?creator_type=user')
+        self.assertEqual(user_res.status_code, 200)
+        self.assertEqual([row['memo_id'] for row in user_res.data['data']], [self.m_user.memo_id])
+
+    def test_batch_delete_moves_only_own_memos_to_trash(self):
+        client = APIClient()
+        client.force_authenticate(self.alice)
+        with patch('memos.views.RagClient.delete_memo') as delete_vec:
+            res = client.post(
+                '/api/memo/batch_delete',
+                {'memo_ids': [self.m_agent_1.memo_id, self.m_agent_2.memo_id, self.m_bob.memo_id]},
+                format='json',
+            )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['data']['deleted_count'], 2)
+        self.assertEqual(set(res.data['data']['deleted_ids']), {self.m_agent_1.memo_id, self.m_agent_2.memo_id})
+        self.assertEqual(delete_vec.call_count, 2)
+
+        self.m_agent_1.refresh_from_db()
+        self.m_agent_2.refresh_from_db()
+        self.m_user.refresh_from_db()
+        self.m_bob.refresh_from_db()
+        self.assertFalse(self.m_agent_1.is_valid)
+        self.assertFalse(self.m_agent_2.is_valid)
+        self.assertTrue(self.m_user.is_valid)
+        self.assertTrue(self.m_bob.is_valid)
+
+        empty_res = client.post('/api/memo/batch_delete', {'memo_ids': []}, format='json')
+        self.assertEqual(empty_res.status_code, 400)
+        self.assertEqual(empty_res.data['code'], 400)
+
+        invalid_res = client.post('/api/memo/batch_delete', {'memo_ids': ['']}, format='json')
+        self.assertEqual(invalid_res.status_code, 400)
+        self.assertEqual(invalid_res.data['code'], 402)
+
+        too_many_res = client.post('/api/memo/batch_delete', {'memo_ids': [f'id-{i}' for i in range(501)]}, format='json')
+        self.assertEqual(too_many_res.status_code, 400)
+        self.assertEqual(too_many_res.data['code'], 400)

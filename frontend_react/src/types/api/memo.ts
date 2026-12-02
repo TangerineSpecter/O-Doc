@@ -1,8 +1,19 @@
+export interface MemoSource {
+    kind: 'web' | 'article' | 'book' | 'memo';
+    title: string;
+    url?: string;
+    domain?: string;
+    id?: string;
+    collId?: string;
+    coll_id?: string;
+}
+
 export interface MemoItem {
     memoId: string;
     content: string;
     tag: string;
     isPinned: boolean;
+    sources?: MemoSource[];
     userId?: string;
     userName?: string;
     agentName?: string;
@@ -26,6 +37,12 @@ export interface CreateMemoParams {
 
 export interface MemoListParams {
     keyword?: string;
+    creator_type?: 'agent' | 'user';
+}
+
+export interface BatchDeleteMemosResult {
+    deletedCount: number;
+    deletedIds: string[];
 }
 
 export interface MemoGraphNode {

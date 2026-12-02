@@ -54,6 +54,12 @@ class Memo(models.Model):
         verbose_name='来源名称',
         db_comment='Agent名称快照；用户来源可为空'
     )
+    sources = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name='关联来源',
+        db_comment='关联的外部参考链接或站内笔记来源快照'
+    )
     is_valid = models.BooleanField(default=True, verbose_name='是否有效', db_comment='是否有效')
     created_at = models.DateTimeField(default=timezone.now, verbose_name='创建时间', db_comment='创建时间')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='更新时间', db_comment='更新时间')

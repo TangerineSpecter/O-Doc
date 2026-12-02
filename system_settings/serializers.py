@@ -718,13 +718,32 @@ class AgentTaskSerializer(PostScopeValidation, serializers.ModelSerializer):
         if kind == 'memo_capture':
             from utils.drf_utils import get_current_user_identifier
             request = self.context.get('request')
-            previous = getattr(self.instance, 'memo_config', {})
+            previous = getattr(self.instance, 'memo_config', None) or {}
             owner = get_current_user_identifier(request) if request else previous.get('owner_id')
             if not owner or (previous.get('owner_id') and previous['owner_id'] != owner):
                 raise serializers.ValidationError('随手记所属账号不匹配')
-            attrs.update(name='随手记', memo_config={'owner_id': owner}, execution_mode='serial',
-                         schedule_mode='random', random_period='weekly', random_allocations={},
-                         trigger='定时任务', followup_enabled=False, followup_agent=None)
+            config = attrs.get('memo_config')
+            if config is None:
+                config = previous
+            elif not isinstance(config, dict):
+                raise serializers.ValidationError({'memo_config': '随手记配置必须为对象'})
+            search_server_id = str(config.get('search_server_id', previous.get('search_server_id', '')) or '').strip()
+            if len(search_server_id) > 40:
+                raise serializers.ValidationError({'memo_config': '搜索服务标识格式不正确'})
+            if search_server_id:
+                from .agent_world.publish_config import search_server
+                try:
+                    search_server({'search_server_id': search_server_id})
+                except ValueError as exc:
+                    raise serializers.ValidationError({'memo_config': str(exc)}) from exc
+            enable_kb = config.get('enable_knowledge_base', previous.get('enable_knowledge_base', True))
+            if not isinstance(enable_kb, bool):
+                raise serializers.ValidationError({'memo_config': '知识库对照开关必须为布尔值'})
+            attrs.update(name='随手记',
+                         memo_config={'owner_id': owner, 'search_server_id': search_server_id,
+                                      'enable_knowledge_base': enable_kb},
+                         execution_mode='serial', schedule_mode='random', random_period='weekly',
+                         random_allocations={}, trigger='定时任务', followup_enabled=False, followup_agent=None)
             if self.instance is None:
                 attrs.setdefault('enabled', False)
                 attrs.setdefault('random_count', 3)

@@ -1,5 +1,6 @@
 import request from '../utils/request';
 import type {
+    BatchDeleteMemosResult,
     CreateMemoParams,
     MemoItem,
     MemoKnowledgeGraph,
@@ -8,7 +9,16 @@ import type {
     MemoVectorSyncResult
 } from '../types/api/memo';
 
-export type {CreateMemoParams, MemoItem, MemoKnowledgeGraph, MemoKnowledgeGraphParams, MemoListParams, MemoVectorSyncResult};
+export type {
+    BatchDeleteMemosResult,
+    CreateMemoParams,
+    MemoItem,
+    MemoKnowledgeGraph,
+    MemoKnowledgeGraphParams,
+    MemoListParams,
+    MemoSource,
+    MemoVectorSyncResult,
+} from '../types/api/memo';
 
 export const getMemoList = (params?: MemoListParams) => {
     return request.get<any, MemoItem[]>('/memo/list', {params});
@@ -36,4 +46,8 @@ export const updateMemo = (memoId: string, data: Partial<CreateMemoParams>) => {
 
 export const deleteMemo = (memoId: string) => {
     return request.delete<any, void>(`/memo/delete/${memoId}`);
+};
+
+export const batchDeleteMemos = (memoIds: string[]) => {
+    return request.post<any, BatchDeleteMemosResult>('/memo/batch_delete', {memo_ids: memoIds});
 };

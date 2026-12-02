@@ -38,6 +38,7 @@ from system_settings.models import Agent, AgentIMMessage, AgentIMSession, AgentL
 from system_settings.sync_scheduler import (
     WebDavAutoSyncScheduler,
     cancel_running_sync,
+    get_runtime_state,
     is_sync_running,
     should_pull_remote_before_push,
     should_start_webdav_scheduler,
@@ -59,6 +60,7 @@ from utils.sftp_client import SftpClient
 from utils.sync_merge import revision_winner
 from utils.sync_media import SnapshotMedia
 from utils.sync_manager import OverwriteConfirmationRequired, SyncChoicesRequired, SyncError, SyncManager
+from utils.sync_policy import NonRetryableSyncError
 from utils.webdav import WebDavClient
 from user.models import UserProfile
 
@@ -786,9 +788,29 @@ class SyncManagerTests(TestCase):
             ('0.9.14', False),
             ('unknown', False),
         ):
-            with self.subTest(remote_version=remote_version):
+            with self.subTest(current_version='1.5.2', remote_version=remote_version):
                 self.assertEqual(
                     SyncManager._is_snapshot_version_compatible(remote_version, '1.5.2'),
+                    compatible,
+                )
+
+        for remote_version, compatible in (
+            ('1.7.3', True),
+            ('1.7.0', True),
+            ('1.6.9', True),
+            ('1.5.87', True),
+            ('1.5.0', True),
+            ('1.4.9', False),
+            ('1.3.9', False),
+            ('0.9.14', False),
+            ('1.7.4', False),
+            ('1.8.0', False),
+            ('2.0.0', False),
+            ('unknown', False),
+        ):
+            with self.subTest(current_version='1.7.3', remote_version=remote_version):
+                self.assertEqual(
+                    SyncManager._is_snapshot_version_compatible(remote_version, '1.7.3'),
                     compatible,
                 )
 
@@ -1023,6 +1045,51 @@ class SyncManagerTests(TestCase):
 
         with self.assertRaisesMessage(SyncError, '远端快照缺少版本信息'):
             manager.validate_remote_snapshot_version({'snapshot_id': 'remote'})
+
+    def test_validate_remote_snapshot_version_allows_baseline_across_multiple_minors(self):
+        manager = SyncManager(FakeWebDavClient(), '/o-doc-sync/')
+
+        with patch.object(SyncManager, 'get_current_app_version', return_value='1.7.3'):
+            manager.validate_remote_snapshot_version({'snapshot_id': 'remote', 'app_version': '1.5.87'})
+
+    def test_validate_remote_snapshot_version_rejects_below_baseline_with_actionable_message(self):
+        manager = SyncManager(FakeWebDavClient(), '/o-doc-sync/')
+
+        with patch.object(SyncManager, 'get_current_app_version', return_value='1.7.3'):
+            with self.assertRaises(NonRetryableSyncError) as ctx:
+                manager.validate_remote_snapshot_version({'snapshot_id': 'remote', 'app_version': '1.4.9'})
+        message = str(ctx.exception)
+        self.assertIn('仅兼容同主版本 v1.5.0 及以上快照', message)
+        self.assertIn('上传到云端', message)
+        self.assertNotIn('升级到同一版本', message)
+
+    def test_force_overwrite_allows_replacing_older_snapshot_but_rejects_newer(self):
+        client = MemoryStorageClient()
+        manager = SyncManager(client, '/backup')
+        Memo.objects.create(memo_id='overwrite-version-test', content='v1.7.3 local', user_id='owner')
+
+        with patch.object(SyncManager, 'get_current_app_version', return_value='1.7.3'):
+            snapshot, _, _ = manager.sync_v2(manual_upload=True)
+            meta_path = manager.remote.snapshot_path(snapshot['meta']['snapshot_id'], 'snapshot_meta.json')
+
+            for older_version in ('1.3.0', ''):
+                with self.subTest(older_version=older_version):
+                    old_meta = {**snapshot['meta'], 'app_version': older_version}
+                    client.files[meta_path] = json.dumps(old_meta).encode('utf-8')
+                    with self.assertRaises(NonRetryableSyncError):
+                        manager.sync_v2(source='scheduler')
+                    replaced, summary, _ = manager.sync_v2(manual_upload=True, force_overwrite=True)
+                    self.assertTrue(summary['force_overwrite'])
+                    self.assertEqual(replaced['meta']['app_version'], '1.7.3')
+                    snapshot = replaced
+                    meta_path = manager.remote.snapshot_path(snapshot['meta']['snapshot_id'], 'snapshot_meta.json')
+
+            newer_meta = {**snapshot['meta'], 'app_version': '1.7.4'}
+            client.files[meta_path] = json.dumps(newer_meta).encode('utf-8')
+            pointer_before = client.files[manager.remote.v2_current_file]
+            with self.assertRaises(NonRetryableSyncError):
+                manager.sync_v2(manual_upload=True, force_overwrite=True)
+            self.assertEqual(client.files[manager.remote.v2_current_file], pointer_before)
 
     def test_stale_cleanup_deletes_book_before_protected_asset(self):
         manager = SyncManager(FakeWebDavClient(), '/o-doc-sync/')
@@ -2704,3 +2771,46 @@ class WebDavSchedulerTests(TestCase):
         self.assertTrue(runtime.get('cancel_requested'))
         self.assertEqual(runtime.get('last_error'), '')
         self.assertIn('同步已取消', runtime.get('last_summary'))
+
+    def test_scheduler_pauses_immediately_on_non_retryable_version_error(self):
+        admin = User.objects.create_superuser(username='sync_admin', email='admin@example.com', password='pass')
+        for error in (
+            NonRetryableSyncError('远端快照由过旧或不兼容的系统版本 v1.4.9 生成，无法直接合并或下载。'),
+            SyncError('战斗快照版本过新，请升级所有设备'),
+        ):
+            with self.subTest(error=str(error)):
+                SystemSetting.objects.filter(key='system_webdav_sync_runtime').delete()
+                Notification.objects.all().delete()
+                scheduler = WebDavAutoSyncScheduler()
+                scheduler._boot_at = timezone.now() - timedelta(hours=1)
+                manager = Mock()
+                manager.sync_v2.side_effect = error
+                with patch.object(scheduler, '_build_sync_manager', return_value=manager):
+                    scheduler._run_sync({'interval': 30}, {})
+                state = get_runtime_state()
+                self.assertEqual(state['status'], 'error')
+                self.assertTrue(state['auto_sync_paused'])
+                self.assertEqual(state['auto_sync_consecutive_failures'], 1)
+                self.assertEqual(state['auto_sync_next_retry_at'], '')
+                self.assertTrue(state['auto_sync_pause_notice_sent'])
+                self.assertFalse(scheduler._is_due(state, 30))
+                notices = list(Notification.objects.filter(user=admin))
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(notices[0].title, '自动同步已暂停，存在版本或格式不兼容')
+                self.assertIn(str(error), notices[0].content)
+
+        SystemSetting.objects.filter(key='system_webdav_sync_runtime').delete()
+        Notification.objects.all().delete()
+        scheduler = WebDavAutoSyncScheduler()
+        scheduler._boot_at = timezone.now() - timedelta(hours=1)
+        manager = Mock()
+        manager.sync_v2.side_effect = SyncError('连接超时')
+        with patch.object(scheduler, '_build_sync_manager', return_value=manager):
+            scheduler._run_sync({'interval': 30}, {})
+        transient_state = get_runtime_state()
+        self.assertEqual(transient_state['status'], 'error')
+        self.assertFalse(transient_state['auto_sync_paused'])
+        self.assertEqual(transient_state['auto_sync_consecutive_failures'], 1)
+        self.assertTrue(transient_state['auto_sync_next_retry_at'])
+        self.assertFalse(transient_state.get('auto_sync_pause_notice_sent'))
+        self.assertEqual(Notification.objects.count(), 0)

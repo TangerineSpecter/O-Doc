@@ -25,11 +25,12 @@ class MemoSerializer(serializers.ModelSerializer):
             'creator_type',
             'creator_id',
             'creator_name',
+            'sources',
             'is_valid',
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['memo_id', 'is_valid', 'created_at', 'updated_at']
+        read_only_fields = ['memo_id', 'sources', 'is_valid', 'created_at', 'updated_at']
 
     def validate_content(self, value):
         if not value or not value.strip():

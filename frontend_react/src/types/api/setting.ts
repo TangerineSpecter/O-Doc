@@ -205,7 +205,7 @@ export type AgentRunStepStatus = AgentRunStatus | 'info';
 export interface AgentTaskConfig {
     mcpToolScope?: AgentTaskMcpToolScope;
     marketConfig?: import('./decision').MarketDecisionConfig;
-    memoConfig?: {ownerId: string};
+    memoConfig?: {ownerId?: string; searchServerId?: string; enableKnowledgeBase?: boolean};
     model?: string | null;
     investmentConfig?: import('./investment').InvestmentConfig;
     taskKind?: 'custom' | 'post_interaction' | 'post_publish' | 'travel' | 'farm' | 'market' | 'investment' | 'cooking' | 'alchemy' | 'blacksmith' | 'lottery' | 'fishing' | 'exploration' | 'memo_capture';

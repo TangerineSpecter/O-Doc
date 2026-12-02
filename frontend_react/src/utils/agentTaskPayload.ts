@@ -18,6 +18,7 @@ export function buildAgentTaskPayload(taskData: Partial<AgentTaskConfig>): SaveA
         travelConfig: taskData.travelConfig,
         investmentConfig: taskData.investmentConfig,
         marketConfig: taskData.marketConfig,
+        memoConfig: taskData.memoConfig,
         postCollectionIds: taskData.postCollectionIds || [],
         postCategoryIds: taskData.postCategoryIds || [],
         trigger: taskData.trigger || '定时任务',

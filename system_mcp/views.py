@@ -103,6 +103,7 @@ def _memo_to_dict(memo):
         'content': memo.content,
         'tag': memo.tag,
         'is_pinned': memo.is_pinned,
+        'sources': memo.sources or [],
         'created_at': memo.created_at.isoformat() if memo.created_at else None,
         'updated_at': memo.updated_at.isoformat() if memo.updated_at else None,
     }

@@ -107,10 +107,18 @@ export const SyncSettings = ({config, status, onChange, onRefreshStatus}: SyncSe
 
     const refreshHistory = actions.refreshHistory;
 
+    const isImmediatePause = Boolean(
+        status.autoSyncPaused
+        && (status.autoSyncConsecutiveFailures || 0) > 0
+        && (status.autoSyncConsecutiveFailures || 0) < (status.autoSyncMaxFailures || 5)
+    );
+
     const statusMeta = status.autoSyncPaused ? {
         icon: AlertCircle,
         label: '自动同步已暂停',
-        desc: '连续失败次数已达上限，需要检查配置并手动恢复',
+        desc: isImmediatePause
+            ? '遇到版本或格式不兼容等阻断错误，已暂停自动同步，需要人工处理'
+            : '连续失败次数已达上限，需要检查配置并手动恢复',
         badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
         bgClass: 'bg-amber-50/50 border-amber-200'
     } : {
@@ -312,8 +320,17 @@ export const SyncSettings = ({config, status, onChange, onRefreshStatus}: SyncSe
                         <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                         <div className="flex-1 min-w-0">
                             <span className="font-semibold block mb-1">自动定时同步已暂停，需要人工处理</span>
-                            <p>连续失败 {status.autoSyncConsecutiveFailures || status.autoSyncMaxFailures || 5} 次后，系统暂停了自动重试；手动任务仍受服务总开关控制。</p>
-                            <p className="mt-1">检查网络和服务器配置，保存配置并通过连接测试后，自动重试会恢复；建议再手动同步一次确认数据已对齐。</p>
+                            {isImmediatePause ? (
+                                <>
+                                    <p>检测到版本或格式不兼容等阻断错误，系统已直接暂停自动重试；手动任务仍受服务总开关控制。</p>
+                                    <p className="mt-1">请按下方错误提示完成系统升级或手动同步处理；完成一次成功的手动同步，或保存配置并通过连接测试后，自动同步会恢复。</p>
+                                </>
+                            ) : (
+                                <>
+                                    <p>连续失败 {status.autoSyncConsecutiveFailures || status.autoSyncMaxFailures || 5} 次后，系统暂停了自动重试；手动任务仍受服务总开关控制。</p>
+                                    <p className="mt-1">检查网络和服务器配置，保存配置并通过连接测试后，自动重试会恢复；建议再手动同步一次确认数据已对齐。</p>
+                                </>
+                            )}
                             {status.lastError && <p className="mt-2 text-amber-800 break-all">最近错误：{status.lastError}</p>}
                             <p className="mt-2 text-amber-700">
                                 {status.autoSyncPauseNoticeSent

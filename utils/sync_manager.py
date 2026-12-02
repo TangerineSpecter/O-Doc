@@ -25,7 +25,14 @@ from system_settings.agent_world.analytics.archive_sync import validate_version 
 from system_settings.agent_world import travel_sync
 from system_settings.agent_world.combat.migration_guard import require_sync_unprotected
 from .sync_merge import item_map, revision_key, merge_records
-from .sync_policy import SyncError, OverwriteConfirmationRequired, SyncChoicesRequired, schema_guard, ensure_not_aborted
+from .sync_policy import (
+    NonRetryableSyncError,
+    OverwriteConfirmationRequired,
+    SyncChoicesRequired,
+    SyncError,
+    ensure_not_aborted,
+    schema_guard,
+)
 from .sync_revision_index import apply_revision_rows, digest_entries, local_manifest_entries, local_revision_rows
 from .sync_repository import SnapshotRepository
 from .sync_media import SnapshotMedia
@@ -67,6 +74,8 @@ class SyncManager:
     SNAPSHOT_RETENTION = 10
 
     REMOTE_LOCK_TTL_SECONDS = 2 * 60 * 60
+
+    MIN_COMPATIBLE_APP_VERSION = (1, 5, 0)
 
     TARGET_APPS = [
         'article', 'anthology', 'categories', 'tags',
@@ -155,24 +164,19 @@ class SyncManager:
 
         remote_parts = remote_parts + (0,) * (3 - len(remote_parts))
         current_parts = current_parts + (0,) * (3 - len(current_parts))
-        remote_major, remote_minor, remote_patch = remote_parts
-        current_major, current_minor, current_patch = current_parts
+        remote_major, remote_minor, _ = remote_parts
+        current_major, current_minor, _ = current_parts
 
         # 远端版本高于当前本机版本时，禁止同步（必须先升级本机）
-        if remote_major > current_major:
-            return False
-        if remote_major == current_major and remote_minor > current_minor:
-            return False
-        if remote_major == current_major and remote_minor == current_minor and remote_patch > current_patch:
+        if remote_parts > current_parts:
             return False
 
-        # 同步快照只做向后兼容：当前版本可以读取同一主版本下的当前小版本
-        # 或上一个小版本快照，但不能读取由更新系统生成的快照。
+        # 禁止跨主版本直接合并/读取
         if remote_major != current_major:
             return False
 
-        # 允许新版服务读取上一个小版本生成的快照，完成升级后的首次同步。
-        return current_minor - remote_minor <= 1
+        # 同主版本下允许向后兼容维护基线（1.5.0 及以上）或相邻上一小版本，完成跨版本升级后的首次同步。
+        return remote_parts >= cls.MIN_COMPATIBLE_APP_VERSION or (current_minor - remote_minor <= 1)
 
 
     @classmethod
@@ -207,7 +211,7 @@ class SyncManager:
         return remote_parts > current_parts
 
 
-    def validate_remote_snapshot_version(self, remote_meta):
+    def validate_remote_snapshot_version(self, remote_meta, *, allow_older=False):
         validate_resident_analytics_version(remote_meta)
         from system_settings.agent_world.market_strategy_sync import validate_version
         validate_version(remote_meta)
@@ -216,45 +220,52 @@ class SyncManager:
         validate_blacksmith_version(remote_meta)
         from quant.sync import SCHEMA_VERSION as quant_schema_version
         if remote_meta and remote_meta.get('quant_schema_version', 0) > quant_schema_version:
-            raise SyncError('量化快照版本过新，请升级所有设备')
+            raise NonRetryableSyncError('量化快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('memo_sprout_schema_version', 0) > 1:
-            raise SyncError('闪念发芽快照版本过新，请升级所有设备')
-        if remote_meta and remote_meta.get('combat_schema_version',0)>20:raise SyncError('战斗快照版本过新，请升级所有设备')
-        if remote_meta and remote_meta.get('fishing_schema_version',0)>2:raise SyncError('钓鱼快照版本过新，请升级所有设备')
-        if remote_meta and remote_meta.get('tournament_schema_version', 0) > 2:raise SyncError('武道大会快照版本过新，请升级所有设备')
+            raise NonRetryableSyncError('闪念发芽快照版本过新，请升级所有设备')
+        if remote_meta and remote_meta.get('combat_schema_version', 0) > 20:
+            raise NonRetryableSyncError('战斗快照版本过新，请升级所有设备')
+        if remote_meta and remote_meta.get('fishing_schema_version', 0) > 2:
+            raise NonRetryableSyncError('钓鱼快照版本过新，请升级所有设备')
+        if remote_meta and remote_meta.get('tournament_schema_version', 0) > 2:
+            raise NonRetryableSyncError('武道大会快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('alchemy_schema_version', 0) > 2:
-            raise SyncError('炼金快照版本高于本机，请升级后恢复。')
+            raise NonRetryableSyncError('炼金快照版本高于本机，请升级后恢复。')
         if remote_meta and remote_meta.get('novel_schema_version', 0) > 1:
-            raise SyncError('小说快照版本高于本机，请升级所有设备。')
+            raise NonRetryableSyncError('小说快照版本高于本机，请升级所有设备。')
         if remote_meta and remote_meta.get('learning_schema_version', 0) > 4:
-            raise SyncError('学习快照版本高于本机，请升级后恢复。')
+            raise NonRetryableSyncError('学习快照版本高于本机，请升级后恢复。')
         if remote_meta and remote_meta.get('crop_schema_version', 0) > 1:
-            raise SyncError('农作物快照版本过新，请升级所有设备')
+            raise NonRetryableSyncError('农作物快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('cooking_schema_version', 0) > 4:
-            raise SyncError('烹饪快照版本高于本机，请升级后恢复。')
+            raise NonRetryableSyncError('烹饪快照版本高于本机，请升级后恢复。')
         if remote_meta and remote_meta.get('social_schema_version', 0) > 2:
-            raise SyncError('社交快照版本高于本机，请升级后同步。')
+            raise NonRetryableSyncError('社交快照版本高于本机，请升级后同步。')
         if not remote_meta:
             return
 
         remote_version = remote_meta.get('app_version')
         current_version = self.get_current_app_version()
         if not remote_version:
-            raise SyncError(
-                "远端快照缺少版本信息，可能由旧版本系统生成。"
-                "请先将两端系统升级到同一版本后再同步。"
+            if allow_older:
+                return
+            raise NonRetryableSyncError(
+                "远端快照缺少版本信息，可能由过旧版本系统生成，无法直接合并或下载。"
+                "若确认本机数据最新，可手动执行「上传到云端」并确认覆盖以重建新版快照。"
             )
 
         if self.is_remote_version_newer(remote_version, current_version):
-            raise SyncError(
+            raise NonRetryableSyncError(
                 f"远端快照由更新的系统 v{remote_version} 生成，当前系统为 v{current_version}。"
                 "请先升级本机后再同步。不要用旧版本上传或先拉后推，以免覆盖另一台已经更新的数据。"
             )
 
-        if not self._is_snapshot_version_compatible(remote_version, current_version):
-            raise SyncError(
-                f"远端快照由系统版本 v{remote_version} 生成，当前系统版本为 v{current_version}。"
-                "请先将两端系统升级到同一版本后再同步。"
+        if not allow_older and not self._is_snapshot_version_compatible(remote_version, current_version):
+            min_version = '.'.join(str(part) for part in self.MIN_COMPATIBLE_APP_VERSION)
+            raise NonRetryableSyncError(
+                f"远端快照由过旧或不兼容的系统版本 v{remote_version} 生成（当前系统为 v{current_version}，"
+                f"仅兼容同主版本 v{min_version} 及以上快照），无法直接合并或下载。"
+                "若确认以本机数据为准，请手动执行「上传到云端」并确认覆盖，将远端升级为当前版本快照。"
             )
 
 
@@ -446,7 +457,7 @@ class SyncManager:
         """Read only the remote metadata needed to replace current, without merging its data."""
         pointer = self.remote.read_json(self.remote.v2_current_file)
         if not isinstance(pointer, dict) or pointer.get('format') != self.SNAPSHOT_FORMAT:
-            legacy = self._get_legacy_snapshot()
+            legacy = self._get_legacy_snapshot(allow_older=True)
             released_book_paths = set(self.media.released_book_rel_paths())
             if released_book_paths:
                 raise SyncError('远端仍是旧版快照，强制覆盖前请先完成一次普通同步以迁移云端图书正文')
@@ -459,8 +470,8 @@ class SyncManager:
         if not isinstance(meta, dict):
             raise SyncError('远端快照元数据格式不正确，无法安全覆盖')
         if meta.get('format') != self.SNAPSHOT_FORMAT:
-            raise SyncError('远端快照格式不受支持，请升级客户端')
-        self.validate_remote_snapshot_version(meta)
+            raise NonRetryableSyncError('远端快照格式不受支持，请升级客户端')
+        self.validate_remote_snapshot_version(meta, allow_older=True)
 
         revisions = self.remote.read_json(self.remote.snapshot_path(snapshot_id, 'revisions.json')) or {}
         if not isinstance(revisions, dict) or any(not isinstance(value, dict) for value in revisions.values()):
@@ -480,13 +491,13 @@ class SyncManager:
         }
 
 
-    def _get_legacy_snapshot(self):
+    def _get_legacy_snapshot(self, *, allow_older=False):
         """将 v1 根目录快照作为首次 v2 合并的只读远端输入，不把缺失记录视为删除。"""
         data = self.remote.read_json(self.remote.data_file)
         if not isinstance(data, list):
             return None
         meta = self.get_remote_snapshot_meta() or {}
-        self.validate_remote_snapshot_version(meta)
+        self.validate_remote_snapshot_version(meta, allow_older=allow_older)
         from quant.sync import validate as validate_quant
         validate_quant(data, meta)
         generated_at = meta.get('generated_at') or timezone.now().isoformat()
@@ -517,7 +528,7 @@ class SyncManager:
     def get_v2_snapshot(self, snapshot_id, *, relax_integrity=False):
         meta = self.remote.read_json(self.remote.snapshot_path(snapshot_id, 'snapshot_meta.json'), required=True)
         if meta.get('format') != self.SNAPSHOT_FORMAT:
-            raise SyncError('远端快照格式不受支持，请升级客户端')
+            raise NonRetryableSyncError('远端快照格式不受支持，请升级客户端')
         self.validate_remote_snapshot_version(meta)
         data = self.remote.read_json(self.remote.snapshot_path(snapshot_id, 'data_index.json'), required=True)
         from learning.sync import validate as validate_learning
