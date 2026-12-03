@@ -39,6 +39,7 @@ class CombatProfile(LifeTimedModel):
     recovered_at = models.DateTimeField(default=timezone.now)
     rest_until = models.DateTimeField(null=True)
     loot_progress = models.JSONField(default=dict)
+    discoveries = models.JSONField(default=dict, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

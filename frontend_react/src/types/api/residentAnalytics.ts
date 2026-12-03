@@ -25,6 +25,7 @@ export interface ResidentAnalyticsLedgerEntry {
 export interface ResidentAnalyticsLedgerPage {
     items: ResidentAnalyticsLedgerEntry[]; page: number; pageSize: number;
     hasMore: boolean; nextPage: number | null;
+    detailArchivedBefore?: string | null;
 }
 export interface ResidentAnalytics {
     startDate: string; endDate: string; actorId: string;

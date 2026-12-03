@@ -36,4 +36,5 @@ export interface DailyFeedResult {
     allTotal: number;
     counts: Partial<Record<Exclude<DailyFeedCategory, 'all'>, number>>;
     actorCounts: Record<string, number>;
+    detailArchivedBefore?: string | null;
 }

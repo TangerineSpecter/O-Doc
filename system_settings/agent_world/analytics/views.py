@@ -200,5 +200,15 @@ class AnalyticsLedgerView(APIView):
             {**row, 'detail': details.get(entry.pk, '')}
             for entry, row in zip(entries, serialized)
         ]
-        return success_result({'items': items, 'page': page, 'pageSize': page_size,
-                               'hasMore': has_more, 'nextPage': page+1 if has_more else None})
+        carry_snap = (
+            WorldLedger.objects.filter(pk=f'archive_carryover:{values["actor_id"]}')
+            .values_list('snapshot', flat=True).first()
+        )
+        archived_before = (
+            carry_snap.get('archived_through') if isinstance(carry_snap, dict) else None
+        )
+        return success_result({
+            'items': items, 'page': page, 'pageSize': page_size,
+            'hasMore': has_more, 'nextPage': page+1 if has_more else None,
+            'detailArchivedBefore': archived_before,
+        })

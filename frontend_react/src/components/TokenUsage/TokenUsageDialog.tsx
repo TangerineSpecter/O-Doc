@@ -525,6 +525,17 @@ export default function TokenUsageDialog({onClose}: {onClose: () => void}) {
                     </div>
                 </div>
 
+                {summary?.detailArchived && (
+                    <div className="flex items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/60 px-3.5 py-2 text-xs text-amber-800">
+                        <Info className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                        <span>
+                            {summary.archivedBefore
+                                ? `${summary.archivedBefore} 之前的逐次模型请求明细已归档为按日汇总；总览、趋势与维度排行保持完整。`
+                                : '所选范围包含已归档的历史按日汇总；总览、趋势与维度排行保持完整。'}
+                        </span>
+                    </div>
+                )}
+
                 {/* 单日按小时展示，多日按天展示 */}
                 {summary && (
                     <TokenUsageTrendChart summary={summary} showHourly={showHourly} />

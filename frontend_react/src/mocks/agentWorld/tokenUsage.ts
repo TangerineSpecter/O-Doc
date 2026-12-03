@@ -168,13 +168,13 @@ export function observationRoute(url: URL, empty: boolean, body: Record<string, 
                 started_at: r.startedAt, ended_at: r.endedAt, input_tokens: r.inputTokens, output_tokens: r.outputTokens, total_tokens: r.totalTokens, usage_complete: r.usageComplete,
                 ...(include ? {content: {...bodies.get(r.id), ...(observationExport ? {request_present: !!hasRequest(r), response_present: !!hasResponse(r)} : {})}} : {})})), by_task: [], by_purpose: [], by_phase: [], by_model_provider: []};
     }
-    if (url.pathname.endsWith('/summary/')) return {...observationMetrics(rows), days: [...new Set(rows.map(row => dayOf(row.startedAt)))].sort().map(date => ({...observationMetrics(rows.filter(row => dayOf(row.startedAt) === date)), day: date})), agents: residents.map(r => ({agentKey: r.id, name: r.name})), tasks: [{taskKey: 'local-task-blacksmith', name: '铁匠铺打造'}, {taskKey: 'local-task-farm', name: '农场经营'}, {taskKey: 'local-task-investment', name: '投资决策'}, {taskKey: 'local-task-market', name: '市场采购'}]} satisfies TokenSummary;
+    if (url.pathname.endsWith('/summary/')) return {...observationMetrics(rows), days: [...new Set(rows.map(row => dayOf(row.startedAt)))].sort().map(date => ({...observationMetrics(rows.filter(row => dayOf(row.startedAt) === date)), day: date})), agents: residents.map(r => ({agentKey: r.id, name: r.name})), tasks: [{taskKey: 'local-task-blacksmith', name: '铁匠铺打造'}, {taskKey: 'local-task-farm', name: '农场经营'}, {taskKey: 'local-task-investment', name: '投资决策'}, {taskKey: 'local-task-market', name: '市场采购'}], detailArchived: false, archivedBefore: null} satisfies TokenSummary;
     if (url.pathname.endsWith('/requests/')) {
         const ordered = [...rows].sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id));
         const offset = Number(p.get('cursor')) || 0;
         const size = Number(pick('page_size', 'pageSize') ?? 50);
         if (!Number.isInteger(size) || size < 1 || size > 500) throw new Error('分页条数无效');
-        return {items: ordered.slice(offset, offset + size), hasMore: offset + size < rows.length, nextCursor: offset + size < rows.length ? String(offset + size) : null};
+        return {items: ordered.slice(offset, offset + size), hasMore: offset + size < rows.length, nextCursor: offset + size < rows.length ? String(offset + size) : null, detailArchived: false, archivedBefore: null};
     }
     if (url.pathname.endsWith('/content/')) return empty ? {available: false, message: '空数据样例'} : bodies.get(decodeURIComponent(url.pathname.split('/').slice(-3)[0])) || {available: false, message: '未采集'};
     if (url.pathname.endsWith('/breakdown/')) {
@@ -185,7 +185,7 @@ export function observationRoute(url: URL, empty: boolean, body: Record<string, 
             return {...observationMetrics(selected), key: k, name: group === 'agent' ? first.agentName : group === 'purpose' ? k : first.taskName, lastAt: selected.map(r => r.startedAt).sort().slice(-1)[0]};
         });
         const page = Number(p.get('page')) || 1;
-        return {items: items.slice((page - 1) * 30, page * 30), total: items.length, page, hasMore: items.length > page * 30, unassigned: null};
+        return {items: items.slice((page - 1) * 30, page * 30), total: items.length, page, hasMore: items.length > page * 30, unassigned: null, detailArchived: false, archivedBefore: null};
     }
     return undefined;
 }

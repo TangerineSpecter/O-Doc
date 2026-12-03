@@ -22,8 +22,10 @@ _start_lock = threading.Lock()
 _thread = None
 _daily_thread = None
 _analytics_thread = None
+_archive_thread = None
 _stop = threading.Event()
 _WORKER_RETRY_SECONDS = 60
+_ARCHIVE_INTERVAL_SECONDS = 1800
 logger = logging.getLogger(__name__)
 
 
@@ -152,6 +154,27 @@ def _daily_loop() -> None:
         run_loop(_stop)
 
 
+def _archive_loop() -> None:
+    from .maintenance.policy import archive_enabled
+    from .maintenance.runner import run_maintenance_cycle
+
+    if _stop.wait(max(30, get_scheduler_initial_delay_seconds())):
+        return
+    while not _stop.is_set():
+        close_old_connections()
+        try:
+            if archive_enabled():
+                summary = run_maintenance_cycle(batch_size=5000, token_max_days=3)
+                logger.debug('后台数据归档维护完成: %s', summary)
+        except (OperationalError, ProgrammingError):
+            logger.debug('归档维护暂不可用，将重试', exc_info=True)
+        except Exception:
+            logger.exception('后台数据归档维护失败，将在下个周期重试')
+        finally:
+            close_old_connections()
+        _stop.wait(_ARCHIVE_INTERVAL_SECONDS)
+
+
 def _supervise_loop(target, label: str) -> None:
     """Restart a loop after unexpected exceptions or returns, unless stopping."""
     while not _stop.is_set():
@@ -168,7 +191,7 @@ def _supervise_loop(target, label: str) -> None:
 
 
 def start_world_worker() -> None:
-    global _thread, _daily_thread, _analytics_thread
+    global _thread, _daily_thread, _analytics_thread, _archive_thread
     server = _is_server_process() or ('runserver' in sys.argv and '--noreload' in sys.argv)
     if not server:
         return
@@ -177,7 +200,9 @@ def start_world_worker() -> None:
         daily_alive = bool(_daily_thread and _daily_thread.is_alive())
         # A stopping worker may still be releasing resources; do not revive it.
         analytics_alive = bool(_analytics_thread and _analytics_thread.is_alive())
-        if (months_alive and daily_alive and analytics_alive) or (_stop.is_set() and any((months_alive, daily_alive, analytics_alive))):
+        archive_alive = bool(_archive_thread and _archive_thread.is_alive())
+        if ((months_alive and daily_alive and analytics_alive and archive_alive)
+                or (_stop.is_set() and any((months_alive, daily_alive, analytics_alive, archive_alive)))):
             return
         _stop.clear()
         if not months_alive:
@@ -193,12 +218,16 @@ def start_world_worker() -> None:
             _analytics_thread = threading.Thread(target=_supervise_loop, args=(lambda: run_loop(_stop), '居民统计'),
                                                 name='resident-analytics', daemon=True)
             _analytics_thread.start()
+        if not archive_alive:
+            _archive_thread = threading.Thread(target=_supervise_loop, args=(_archive_loop, '数据压缩归档'),
+                                               name='agent-world-archive', daemon=True)
+            _archive_thread.start()
 
 
 def stop_world_worker() -> None:
     with _start_lock:
         _stop.set()
-        threads = (_thread, _daily_thread, _analytics_thread)
+        threads = (_thread, _daily_thread, _analytics_thread, _archive_thread)
     for thread in threads:
         if thread and thread.is_alive():
             thread.join(timeout=2)

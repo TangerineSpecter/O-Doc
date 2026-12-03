@@ -13,6 +13,8 @@ class ResidentAnalyticsDay(models.Model):
     version = models.PositiveSmallIntegerField(default=ARCHIVE_VERSION)
     contribution = models.JSONField()
     digest = models.CharField(max_length=64)
+    sealed = models.BooleanField(default=False, db_index=True)
+    sealed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['owner_id', 'day'], name='resident_analytics_owner_day')]
@@ -27,6 +29,7 @@ class ResidentAnalyticsWork(models.Model):
     scope_generation = models.BigIntegerField(default=0)
     verified_digest = models.CharField(max_length=64, blank=True)
     dirty = models.BooleanField(default=True)
+    sealed = models.BooleanField(default=False, db_index=True)
     after = models.DateTimeField(default=timezone.now)
     error = models.CharField(max_length=64, blank=True)
 

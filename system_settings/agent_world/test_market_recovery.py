@@ -68,8 +68,9 @@ class MarketRecoveryTests(TestCase):
         self.assertFalse(self.pending_usage.usage_complete)
         self.assertEqual(self.success_usage.total_tokens, 2783)
         self.assertEqual(self.success_usage.status, 'success')
-        self.assertTrue(SyncEntityState.objects.filter(model_label='system_settings.agenttokenusage',
-                                                     object_pk=self.pending_usage.pk).exists())
+        # Raw AgentTokenUsage is device-local since migration 0116; daily rollups sync instead.
+        self.assertFalse(SyncEntityState.objects.filter(model_label='system_settings.agenttokenusage',
+                                                      object_pk=self.pending_usage.pk).exists())
         self.assertFalse(MarketRuntime.objects.filter(pk=self.session.pk).exists())
         self.assertEqual(WorldAction.objects.filter(snapshot__market_energy=True).count(), energy_before)
         steps = self.record.steps

@@ -65,6 +65,7 @@ export default function ResidentLedgerPanel({
     const [loading, setLoading] = useState(false);
     const [loadingMore, setLoadingMore] = useState(false);
     const [hasMore, setHasMore] = useState(false);
+    const [detailArchivedBefore, setDetailArchivedBefore] = useState<string | null>(null);
     const [error, setError] = useState('');
     const scrollRoot = useRef<HTMLDivElement>(null);
     const loadNextRef = useRef<() => Promise<void>>(async () => undefined);
@@ -77,6 +78,7 @@ export default function ResidentLedgerPanel({
         let more = true;
 
         setItems([]);
+        setDetailArchivedBefore(null);
         setError('');
         setHasMore(false);
         setLoading(Boolean(residentId));
@@ -95,6 +97,7 @@ export default function ResidentLedgerPanel({
                 }, controller.signal);
                 if (!active) return;
                 setItems(current => initial ? result.items : [...current, ...result.items]);
+                if (initial) setDetailArchivedBefore(result.detailArchivedBefore ?? null);
                 more = result.hasMore;
                 nextPage = result.nextPage || nextPage;
                 setHasMore(more);
@@ -185,6 +188,11 @@ export default function ResidentLedgerPanel({
                     </div>
                 ) : items.length ? (
                     <div className="divide-y divide-slate-100">
+                        {detailArchivedBefore && startDate <= detailArchivedBefore && (
+                            <div className="bg-amber-50/60 px-4 py-2 text-[11px] text-amber-800 sm:px-5">
+                                {detailArchivedBefore} 及之前的逐条流水已归档折叠，居民钱包余额与每日统计保持精确。
+                            </div>
+                        )}
                         {items.map(entry => {
                             const expense = entry.amount.startsWith('-');
                             const detail = detailFor(entry);
@@ -218,7 +226,11 @@ export default function ResidentLedgerPanel({
                             <ArrowUpRight className="h-5 w-5"/>
                         </span>
                         <h4 className="mt-3 text-sm font-semibold text-slate-700">区间内暂无收支明细</h4>
-                        <p className="mt-1 text-xs text-slate-400">这个时间范围没有已记录的收入或支出</p>
+                        <p className="mt-1 text-xs text-slate-400">
+                            {detailArchivedBefore && startDate <= detailArchivedBefore
+                                ? `${detailArchivedBefore} 及之前的逐条流水已归档至居民每日统计，钱包余额已结转保留`
+                                : '这个时间范围没有已记录的收入或支出'}
+                        </p>
                     </div>
                 )}
             </div>

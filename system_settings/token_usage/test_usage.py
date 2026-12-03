@@ -1,6 +1,6 @@
 import copy
 import json
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -319,17 +319,24 @@ class UsageTests(TestCase):
 
     def test_sync_snapshot_identity_merge_and_running_restore(self):
         from utils.sync_manager import SyncManager
+        from .models import AgentTokenUsageDaily, daily_usage_id
         manager = SyncManager()
         row = self.capture(value=usage())
-        self.assertTrue(SyncEntityState.objects.filter(model_label='system_settings.agenttokenusage', object_pk=row.pk).exists())
+        # Raw per-request usage stays device-local; daily rollups are synced instead.
+        self.assertFalse(SyncEntityState.objects.filter(model_label='system_settings.agenttokenusage', object_pk=row.pk).exists())
+        daily = AgentTokenUsageDaily.objects.create(
+            id=daily_usage_id('u1', '2026-10-10', self.agent.pk, self.task.pk, 'task'),
+            owner_key='u1', day=date(2026, 10, 10), agent_key=self.agent.pk, agent_name=self.agent.name,
+            task_key=self.task.pk, task_name=self.task.name, purpose='task',
+            input_tokens=10, output_tokens=5, total_tokens=15, large_model_tokens=15,
+            request_count=1, execution_count=1,
+        )
         snapshot = manager.build_snapshot_data()
-        fact = next(x for x in snapshot if x['model'] == 'system_settings.agenttokenusage')
-        self.assertEqual(fact['pk'], row.pk)
-        # Duplicate restores use the stable primary key, never new usage IDs.
-        for _ in range(2):
-            for obj in serializers.deserialize('json', json.dumps([fact])):
-                obj.save()
-        self.assertEqual(AgentTokenUsage.objects.count(), 1)
+        self.assertFalse(any(x['model'] == 'system_settings.agenttokenusage' for x in snapshot))
+        daily_fact = next(x for x in snapshot if x['model'] == 'system_settings.agenttokenusagedaily')
+        self.assertEqual(daily_fact['pk'], daily.pk)
+        # Legacy normalize_restored_usage and merge_usage_fact helpers remain compatible.
+        fact = json.loads(serializers.serialize('json', [row]))[0]
         pending = copy.deepcopy(fact)
         pending['fields']['status'] = 'running'
         normalize_restored_usage([pending])
@@ -371,19 +378,21 @@ class UsageTests(TestCase):
         row = self.capture(value=usage())
         manager = SyncManager()
         snapshot = manager.build_snapshot_data()
-        pending = next(x for x in snapshot if x['model'] == 'system_settings.agenttokenusage')
-        pending['fields']['status'] = 'running'
+        # Simulate a legacy snapshot that still includes a raw agenttokenusage row: restore ignores it and keeps local rows.
+        legacy_pending = json.loads(serializers.serialize('json', [row]))[0]
+        legacy_pending['fields']['status'] = 'running'
+        snapshot_with_legacy = [*snapshot, legacy_pending]
         with TemporaryDirectory(prefix='usage-sync-test-') as root:
             media = Path(root) / 'media'; media.mkdir()
             sentinel = Path(root) / 'outside-media'; sentinel.write_text('untouched')
             with override_settings(MEDIA_ROOT=media, CHROMA_DB_PATH=Path(root) / 'chroma'), patch('article.image_search_service.delete_image_vectors'):
-                manager.apply_snapshot_data(copy.deepcopy(snapshot))
-                manager.apply_snapshot_data(copy.deepcopy(snapshot))
+                manager.apply_snapshot_data(copy.deepcopy(snapshot_with_legacy))
+                manager.apply_snapshot_data(copy.deepcopy(snapshot_with_legacy))
             self.assertEqual(sentinel.read_text(), 'untouched')
         row.refresh_from_db()
-        self.assertEqual(row.status, 'interrupted')
+        self.assertEqual(row.status, 'success')
         self.assertEqual(row.total_tokens, 15)
-        self.assertFalse(row.usage_complete)
+        self.assertTrue(row.usage_complete)
         self.assertEqual(AgentTokenUsage.objects.count(), 1)
         response = self.api('requests', {'all': '1'})
         payload = json.loads(CamelCaseJSONRenderer().render(response.data))['data']['items'][0]

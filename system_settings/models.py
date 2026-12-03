@@ -1052,7 +1052,7 @@ from .agent_world.cooking_models import CookingCatalog, CookingSkill, CookingOpe
 from .agent_world.alchemy_models import AlchemyCatalog, AlchemySkill, AlchemyOperation, AlchemyIntegrity  # noqa: E402,F401
 from .agent_world.blacksmith_models import BlacksmithCatalog, BlacksmithOperation, BlacksmithIntegrity, BlacksmithGoal  # noqa: E402,F401
 
-from .token_usage.models import AgentTokenUsage  # noqa: E402,F401
+from .token_usage.models import AgentTokenUsage, AgentTokenUsageDaily  # noqa: E402,F401
 
 from .agent_world.memory.models import AgentMemoryState, AgentMemoryLease  # noqa: E402,F401
 

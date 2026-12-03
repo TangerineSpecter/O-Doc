@@ -15,7 +15,7 @@ from ..fishing.models import FishingEvent, FishingTrip
 from ..travel_models import TravelJourney
 from ..lottery_models import LotteryTicket
 from .archive import enqueue
-from .models import ResidentAnalyticsWork
+from .models import ResidentAnalyticsDay, ResidentAnalyticsWork
 
 
 def history_start(today):
@@ -44,12 +44,19 @@ def enqueue_history(owner, earliest, today):
     if covered.count() == (last - earliest).days + 1:
         return
 
+    known_days = set(covered) | set(
+        ResidentAnalyticsDay.objects.filter(owner_id=owner, day__range=(earliest, last), sealed=True)
+        .values_list('day', flat=True)
+    )
+    if len(known_days) == (last - earliest).days + 1:
+        return
+
     # Custom report ranges can leave gaps anywhere. Read covered days in order
     # and stop as soon as this worker tick has its 15 most recent missing days.
     missing = []
     day = last
     one_day = timedelta(days=1)
-    for known in covered.order_by('-day').iterator(chunk_size=128):
+    for known in sorted(known_days, reverse=True):
         while day > known and len(missing) < 15:
             missing.append(day)
             day -= one_day

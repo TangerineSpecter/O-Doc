@@ -6,7 +6,7 @@ from django.db.models import QuerySet
 from django.http import FileResponse
 from rest_framework.request import Request
 
-from .queries import finish_metrics
+from .queries import filtered_daily, finish_metrics
 from .content import current_device_id, request_content
 from system_settings.agent_world.life_time import local_time
 
@@ -15,6 +15,12 @@ REPORT_FIELDS = (
     'purpose', 'phase', 'model_key', 'model_name', 'provider_key', 'provider_name',
     'attempt', 'status', 'input_tokens', 'output_tokens', 'total_tokens',
     'cached_tokens', 'reasoning_tokens', 'usage_complete', 'started_at', 'ended_at',
+)
+DAILY_REPORT_FIELDS = (
+    'day', 'agent_key', 'agent_name', 'task_key', 'task_name', 'purpose',
+    'input_tokens', 'output_tokens', 'total_tokens', 'cached_tokens', 'reasoning_tokens',
+    'large_model_tokens', 'decision_model_tokens', 'request_count', 'incomplete_count',
+    'failed_count', 'execution_count', 'last_at',
 )
 GROUP_FIELDS = {
     'by_task': ('task_key', 'task_name'),
@@ -30,7 +36,8 @@ class ObservationSelectionChanged(ValueError):
 
 def new_metrics() -> dict:
     return dict(input_tokens=0, output_tokens=0, total_tokens=0, request_count=0,
-                incomplete_count=0, failed_count=0, running_count=0, records=set())
+                incomplete_count=0, failed_count=0, running_count=0, records=set(),
+                archived_executions=0)
 
 
 def add_metrics(stats: dict, row: dict) -> None:
@@ -45,9 +52,19 @@ def add_metrics(stats: dict, row: dict) -> None:
         stats['records'].add(row['record_key'])
 
 
+def add_daily_metrics(stats: dict, row: dict) -> None:
+    stats['input_tokens'] += int(row['input_tokens'] or 0)
+    stats['output_tokens'] += int(row['output_tokens'] or 0)
+    stats['total_tokens'] += int(row['total_tokens'] or 0)
+    stats['request_count'] += int(row['request_count'] or 0)
+    stats['incomplete_count'] += int(row['incomplete_count'] or 0)
+    stats['failed_count'] += int(row['failed_count'] or 0)
+    stats['archived_executions'] += int(row['execution_count'] or 0)
+
+
 def finish(stats: dict) -> dict:
-    result = {key: value for key, value in stats.items() if key != 'records'}
-    result['execution_count'] = len(stats['records'])
+    result = {key: value for key, value in stats.items() if key not in ('records', 'archived_executions')}
+    result['execution_count'] = len(stats['records']) + int(stats.get('archived_executions') or 0)
     return finish_metrics(result)
 
 
@@ -80,19 +97,30 @@ def export_report(rows: QuerySet, request: Request, *, observation: dict | None 
     def write(value) -> None:
         report_file.write(json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8'))
 
+    archived_daily_rows = []
+    if observation is None and not include_content:
+        for drow in filtered_daily(request).order_by('day', 'agent_key', 'task_key', 'purpose').values(*DAILY_REPORT_FIELDS).iterator(chunk_size=1000):
+            entry = dict(drow)
+            entry['day'] = entry['day'].isoformat()
+            entry['last_at'] = local_time(entry['last_at']).isoformat() if entry['last_at'] else None
+            archived_daily_rows.append(entry)
+
     try:
+        limitations = [
+            '未知用量保留 null，汇总只累加已知值；未采集历史不补估算。',
+            ('正文来自本机最近 30 个自然日的快照；未采集、过期或保存失败的正文无法补齐。'
+             if include_content else '报告不是服务商账单，不含凭据、提示词或模型响应正文。'),
+            '明细及汇总来自同一次遍历；运行中的状态可能在导出后更新。',
+            '阶段不等于决策/生成角色，需结合任务代码分析。',
+            '独立 Jev 演示未经过正式用量采集，不在此报告范围内。',
+        ]
+        if archived_daily_rows:
+            limitations.append('超过保留期的历史请求已按日归档至 archived_daily，并已计入 summary、by_task 与 by_purpose 汇总。')
         metadata = {
             'format_version': 2 if include_content else 1, 'generated_at': now.isoformat(), 'timezone': 'Asia/Shanghai',
             'filters': effective_filters(request, now),
             'scope': '当前账号可见且符合筛选条件的全部已采集请求，不受页面分页影响',
-            'limitations': [
-                '未知用量保留 null，汇总只累加已知值；未采集历史不补估算。',
-                ('正文来自本机最近 30 个自然日的快照；未采集、过期或保存失败的正文无法补齐。'
-                 if include_content else '报告不是服务商账单，不含凭据、提示词或模型响应正文。'),
-                '明细及汇总来自同一次遍历；运行中的状态可能在导出后更新。',
-                '阶段不等于决策/生成角色，需结合任务代码分析。',
-                '独立 Jev 演示未经过正式用量采集，不在此报告范围内。',
-            ],
+            'limitations': limitations,
         }
         if include_content:
             metadata.update(include_content=True, order='started_at,id',
@@ -134,7 +162,18 @@ def export_report(rows: QuerySet, request: Request, *, observation: dict | None 
             write(row)
         if observation is not None and stats['request_count'] != observation['expected_request_count']:
             raise ObservationSelectionChanged('观测请求在导出期间发生变化')
-        report_file.write(b'],"summary":')
+        if archived_daily_rows:
+            for drow in archived_daily_rows:
+                add_daily_metrics(stats, drow)
+                for name in ('by_task', 'by_purpose'):
+                    key = tuple(drow[field] for field in GROUP_FIELDS[name])
+                    group = groups[name].setdefault(key, new_metrics())
+                    add_daily_metrics(group, drow)
+            report_file.write(b'],"archived_daily":')
+            write(archived_daily_rows)
+            report_file.write(b',"summary":')
+        else:
+            report_file.write(b'],"summary":')
         totals = finish(stats)
         if include_content:
             totals.update(content_available_count=content_count,

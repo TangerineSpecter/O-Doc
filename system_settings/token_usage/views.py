@@ -8,7 +8,7 @@ from djangorestframework_camel_case.render import CamelCaseJSONRenderer
 from utils.response_utils import success_result, valid_result
 from . import details as request_details
 from .content import request_content
-from .queries import breakdown, decision_model_filter, filtered_usage, summary, visible_usage
+from .queries import archive_boundary, breakdown, decision_model_filter, filtered_daily, filtered_usage, summary, visible_usage
 from .report import export_report
 from system_settings.agent_world.life_time import local_time, storage_time
 
@@ -50,7 +50,7 @@ class TokenUsageView(APIView):
                 page = int(request.query_params.get('page', '1'))
                 if page < 1:
                     raise ValueError('页码无效')
-                return success_result(breakdown(rows, request.query_params.get('group', 'agent'), page))
+                return success_result(breakdown(rows, request.query_params.get('group', 'agent'), page, request=request))
             page_size = int(request.query_params.get('page_size', '50'))
             if not 1 <= page_size <= 500:
                 raise ValueError('分页条数无效')
@@ -74,7 +74,12 @@ class TokenUsageView(APIView):
                 item['ended_at'] = local_time(item['ended_at']).isoformat() if item['ended_at'] else None
             more = len(items) > page_size
             items = items[:page_size]
-            return success_result({'items': items, 'has_more': more,
-                'next_cursor': f"{items[-1]['started_at']}|{items[-1]['id']}" if more else None})
+            return success_result({
+                'items': items,
+                'has_more': more,
+                'next_cursor': f"{items[-1]['started_at']}|{items[-1]['id']}" if more else None,
+                'detail_archived': filtered_daily(request).exists(),
+                'archived_before': archive_boundary(request),
+            })
         except (ValueError, TypeError, OverflowError):
             return valid_result('日期、筛选条件或分页参数无效', status=400)

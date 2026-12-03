@@ -39,6 +39,7 @@ LOCAL_ONLY_MODEL_LABELS = frozenset({
     'system_settings.travelseedstate',
     'system_settings.agentexecutionlease', 'system_settings.worldactionruntime',
     'system_settings.agentrandomruntime',
+    'system_settings.agenttokenusage',
     'system_settings.syncentitystate', 'book_analysis.sourcecache',
     'book_analysis.segmentcache', 'book_analysis.analysisrun', 'book_analysis.workerlease',
     'book_analysis.executionevent',

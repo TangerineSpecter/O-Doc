@@ -1,0 +1,97 @@
+"""Local-only operational table cleanup (never synced via WebDAV)."""
+from datetime import datetime, time, timedelta
+from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
+from django.utils import timezone
+
+from ..combat.models import CombatRuntime, EquipmentInstance, Exploration
+from ..combat.party_models import AdventureParty
+from ..life_time import SHANGHAI, local_time, storage_time
+from ..market_plan_models import MarketDispositionTask, MarketNoBuy, MarketTick
+from .sync_state_prune import delete_with_sync_state
+
+
+def _batch_delete(model, pks, chunk_size: int = 5000) -> int:
+    total = 0
+    pk_field = model._meta.pk.attname
+    for start in range(0, len(pks), chunk_size):
+        chunk = pks[start:start + chunk_size]
+        deleted, _ = model.objects.filter(**{f'{pk_field}__in': chunk}).delete()
+        total += deleted
+    return total
+
+
+def cleanup_local_tables(*, retention_days: int = 7, max_rows: int = 20000,
+                         dry_run: bool = False, now=None) -> dict:
+    """Trim aged device-local MarketTick, MarketDispositionTask, orphan CombatRuntime, and orphan MarketNoBuy."""
+    current_now = now or timezone.now()
+    cutoff_day = local_time(current_now).date() - timedelta(days=max(1, int(retention_days)))
+    cutoff_dt = storage_time(datetime.combine(cutoff_day, time.min, SHANGHAI))
+
+    # 1. MarketTick older than retention_days
+    tick_pks = list(
+        MarketTick.objects.filter(created_at__lt=cutoff_dt)
+        .order_by('created_at', 'pk')
+        .values_list('id', flat=True)[:max_rows]
+    )
+
+    # 2. Completed or exhausted MarketDispositionTask older than retention_days
+    disp_pks = list(
+        MarketDispositionTask.objects.filter(updated_at__lt=cutoff_dt)
+        .filter(Q(status='done') | Q(status='failed', attempts__gte=3))
+        .order_by('updated_at', 'pk')
+        .values_list('id', flat=True)[:max_rows]
+    )
+
+    # 3. Inactive orphan CombatRuntime rows whose Exploration/AdventureParty no longer exist
+    live_run = Exploration.objects.filter(pk=OuterRef('pk'))
+    live_party = AdventureParty.objects.filter(pk=OuterRef('pk'))
+    runtime_pks = list(
+        CombatRuntime.objects.filter(authorized=False, promotion_pending=False)
+        .exclude(pk='combat-worker')
+        .exclude(pk__startswith='auto:')
+        .annotate(_has_run=Exists(live_run), _has_party=Exists(live_party))
+        .filter(_has_run=False, _has_party=False)
+        .values_list('id', flat=True)[:max_rows]
+    )
+
+    # 4. Orphan MarketNoBuy rows whose EquipmentInstance was pruned (synced table, use delete_with_sync_state)
+    live_equip = EquipmentInstance.objects.filter(pk=OuterRef('equipment_id'))
+    nobuy_pks = list(
+        MarketNoBuy.objects.annotate(_has_equip=Exists(live_equip))
+        .filter(_has_equip=False)
+        .values_list('id', flat=True)[:max_rows]
+    )
+
+    if dry_run:
+        return {
+            'market_ticks_deleted': len(tick_pks),
+            'disposition_tasks_deleted': len(disp_pks),
+            'combat_runtimes_deleted': len(runtime_pks),
+            'orphan_no_buy_deleted': len(nobuy_pks),
+            'performance_maintained': False,
+            'cutoff_day': cutoff_day.isoformat(),
+        }
+
+    with transaction.atomic():
+        ticks_deleted = _batch_delete(MarketTick, tick_pks)
+        disp_deleted = _batch_delete(MarketDispositionTask, disp_pks)
+        runtime_deleted = _batch_delete(CombatRuntime, runtime_pks)
+        nobuy_deleted = delete_with_sync_state(MarketNoBuy, nobuy_pks)
+
+    perf_ok = False
+    try:
+        from system_performance.storage import maintain as maintain_performance
+        maintain_performance()
+        perf_ok = True
+    except Exception:
+        perf_ok = False
+
+    return {
+        'market_ticks_deleted': ticks_deleted,
+        'disposition_tasks_deleted': disp_deleted,
+        'combat_runtimes_deleted': runtime_deleted,
+        'orphan_no_buy_deleted': nobuy_deleted,
+        'performance_maintained': perf_ok,
+        'cutoff_day': cutoff_day.isoformat(),
+    }

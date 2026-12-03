@@ -92,7 +92,9 @@ export default function TokenUsageTrendChart({summary, showHourly}: {summary: To
     const [showLargeModel, setShowLargeModel] = useState(true);
     const [showDecisionModel, setShowDecisionModel] = useState(true);
 
+    const hourlyArchived = showHourly && Boolean(summary.detailArchived) && !(summary.hours && summary.hours.length > 0);
     const chartData = useMemo<ChartPoint[]>(() => {
+        if (hourlyArchived) return [];
         if (!showHourly) {
             return summary.days.map(item => ({
                 day: item.day,
@@ -115,7 +117,7 @@ export default function TokenUsageTrendChart({summary, showHourly}: {summary: To
                 decisionModelTokens: item?.decisionModelTokens || 0,
             };
         });
-    }, [summary, showHourly]);
+    }, [summary, showHourly, hourlyArchived]);
 
     const peakDay = summary.days.length
         ? summary.days.reduce((max, day) => (day.totalTokens > max.totalTokens ? day : max), summary.days[0])
@@ -362,6 +364,10 @@ export default function TokenUsageTrendChart({summary, showHourly}: {summary: To
                             </LineChart>
                         )}
                     </ResponsiveContainer>
+                </div>
+            ) : hourlyArchived ? (
+                <div className="rounded-xl border border-slate-100 bg-slate-50/70 py-8 px-4 text-center text-xs text-slate-500">
+                    当日逐次请求已归档为按日汇总，暂不展示 24 小时分时分布；上方总计与下方排行均为完整统计。
                 </div>
             ) : (
                 <div className="py-8 text-center text-xs text-slate-400">该日期范围暂无采集记录</div>

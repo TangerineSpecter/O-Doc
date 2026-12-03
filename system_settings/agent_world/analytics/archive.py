@@ -1,16 +1,18 @@
 """Persistent per-day work and verified reads for the resident report."""
-from datetime import timedelta
+from datetime import date, timedelta
 from hashlib import sha256
 from django.db import connection, transaction
-from django.db.models import F, OuterRef, Subquery
+from django.db.models import F, Min, OuterRef, Subquery
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 from system_settings.sync_state import canonical_hash
+from ..life_time import local_time
 from .consistency import analytics_snapshot
 from .day_report import combine
 from .models import ARCHIVE_VERSION as VERSION, ResidentAnalyticsDay, ResidentAnalyticsWork
 
 REFRESH_INTERVAL = timedelta(minutes=10)
+DEFAULT_SEAL_CUTOFF_DAYS = 2
 
 
 def days_between(first, last):
@@ -21,7 +23,122 @@ def identity(owner, day):
     return sha256(f'{owner}:{day.isoformat()}'.encode()).hexdigest()
 
 
+def is_valid_day_digest(row: ResidentAnalyticsDay) -> bool:
+    if row.version != VERSION or not isinstance(row.contribution, dict):
+        return False
+    expected = canonical_hash([row.version, row.owner_id, row.day.isoformat(), row.contribution])
+    return row.digest == expected
+
+
+def sealed_days_for(owner: str, days: set[date]) -> set[date]:
+    if not owner or not days:
+        return set()
+    rows = ResidentAnalyticsDay.objects.filter(
+        owner_id=owner, day__in=days, version=VERSION, sealed=True,
+    )
+    return {row.day for row in rows if is_valid_day_digest(row)}
+
+
+def _earliest_open_day_by_owner(owner: str | None = None) -> dict[str, date]:
+    from ..combat.models import Exploration
+    from ..combat.party_models import AdventureParty
+    from ..fishing.models import FishingTrip
+    from ..lottery_models import LotteryRound
+    from ..market_models import MarketSession
+    from ..travel_models import TravelJourney
+
+    queries = (
+        (Exploration.objects.filter(status__in=['preparing', 'active', 'paused', 'settling']), 'created_at'),
+        (AdventureParty.objects.exclude(status='completed'), 'created_at'),
+        (MarketSession.objects.filter(status='active'), 'created_at'),
+        (FishingTrip.objects.filter(ended_at__isnull=True), 'created_at'),
+        (TravelJourney.objects.filter(status='active'), 'created_at'),
+        (LotteryRound.objects.filter(settled_at__isnull=True), 'opens_at'),
+    )
+    earliest: dict[str, date] = {}
+    for qs, field in queries:
+        if owner is not None:
+            qs = qs.filter(owner_id=owner)
+        for owner_id, first_at in qs.values('owner_id').annotate(first=Min(field)).values_list('owner_id', 'first'):
+            if not owner_id or not first_at:
+                continue
+            day = local_time(first_at).date()
+            prev = earliest.get(owner_id)
+            if prev is None or day < prev:
+                earliest[owner_id] = day
+    return earliest
+
+
+def seal_eligible_days(*, owner: str | None = None, cutoff_days: int = DEFAULT_SEAL_CUTOFF_DAYS,
+                       limit: int = 60, dry_run: bool = False, now=None) -> dict:
+    """Seal verified historical days so subsequent raw-detail pruning never invalidates analytics."""
+    current_now = now or timezone.now()
+    cutoff_day = local_time(current_now).date() - timedelta(days=max(1, int(cutoff_days)))
+    open_days = _earliest_open_day_by_owner(owner)
+
+    qs = ResidentAnalyticsWork.objects.filter(
+        sealed=False, dirty=False, error='', day__lte=cutoff_day,
+    ).exclude(verified_digest='')
+    if owner is not None:
+        qs = qs.filter(owner_id=owner)
+    candidates = list(qs.order_by('day', 'pk')[:limit])
+    if not candidates:
+        return {'sealed': 0, 'skipped_open': 0, 'skipped_invalid': 0, 'cutoff_day': cutoff_day.isoformat()}
+
+    day_map = ResidentAnalyticsDay.objects.filter(
+        pk__in=[row.pk for row in candidates], version=VERSION,
+    ).in_bulk()
+
+    sealed_count = 0
+    skipped_open = 0
+    skipped_invalid = 0
+    from ..farm_gate import farm_gate
+
+    for work in candidates:
+        open_day = open_days.get(work.owner_id)
+        if open_day is not None and work.day >= open_day:
+            skipped_open += 1
+            continue
+        day_row = day_map.get(work.pk)
+        if (day_row is None or day_row.owner_id != work.owner_id or day_row.day != work.day
+                or day_row.digest != work.verified_digest or not is_valid_day_digest(day_row)):
+            skipped_invalid += 1
+            continue
+        if dry_run:
+            sealed_count += 1
+            continue
+        with farm_gate(), transaction.atomic():
+            locked_work = ResidentAnalyticsWork.objects.select_for_update().filter(
+                pk=work.pk, sealed=False, dirty=False, error='', verified_digest=work.verified_digest,
+            ).first()
+            if not locked_work:
+                continue
+            locked_day = ResidentAnalyticsDay.objects.select_for_update().filter(
+                pk=work.pk, owner_id=work.owner_id, day=work.day,
+                version=VERSION, digest=locked_work.verified_digest,
+            ).first()
+            if not locked_day or not is_valid_day_digest(locked_day):
+                skipped_invalid += 1
+                continue
+            if not locked_day.sealed:
+                locked_day.sealed = True
+                locked_day.sealed_at = current_now
+                locked_day.save(update_fields=['sealed', 'sealed_at'])
+            locked_work.sealed = True
+            locked_work.save(update_fields=['sealed'])
+            sealed_count += 1
+
+    return {
+        'sealed': sealed_count,
+        'skipped_open': skipped_open,
+        'skipped_invalid': skipped_invalid,
+        'cutoff_day': cutoff_day.isoformat(),
+    }
+
+
 def enqueue(owner, days):
+    if not days:
+        return
     work = ResidentAnalyticsWork.objects.filter(owner_id=owner, day__in=days)
     missing = set(days) - set(work.values_list('day', flat=True))
     if not missing:
@@ -40,25 +157,43 @@ def enqueue(owner, days):
 
 def read_report(owner, first, last, actor):
     days = days_between(first, last)
-    enqueue(owner, days)
-    work = ResidentAnalyticsWork.objects.filter(owner_id=owner, day__range=(first, last))
+    sealed_rows = {}
+    for row in ResidentAnalyticsDay.objects.filter(
+        owner_id=owner, day__range=(first, last), version=VERSION, sealed=True,
+    ):
+        if is_valid_day_digest(row):
+            sealed_rows[row.day] = row.contribution
+
+    unsealed_days = [day for day in days if day not in sealed_rows]
+    if not unsealed_days:
+        ordered = [(day, sealed_rows[day]) for day in days]
+        return complete_report(owner, ordered, first, last, actor, False)
+
+    enqueue(owner, unsealed_days)
+    work = ResidentAnalyticsWork.objects.filter(owner_id=owner, day__in=unsealed_days)
     with analytics_snapshot():
-        errors = set(work.exclude(error='').values_list('error', flat=True))
+        errors = set(work.filter(sealed=False).exclude(error='').values_list('error', flat=True))
         if errors:
             return {'archiveError': sorted(errors)[0]}
         verified = work.filter(pk=OuterRef('pk'), day=OuterRef('day'))
-        ready = (ResidentAnalyticsDay.objects.filter(owner_id=owner, day__range=(first, last), version=VERSION)
+        ready = (ResidentAnalyticsDay.objects.filter(owner_id=owner, day__in=unsealed_days, version=VERSION)
                  .alias(proof=Subquery(verified.values('verified_digest')[:1])).filter(digest=F('proof')))
-        ready_count = ready.count()
+        ready_unsealed = dict(ready.values_list('day', 'contribution'))
+        ready_count = len(sealed_rows) + len(ready_unsealed)
         if ready_count == len(days):
-            rows = list(ready.order_by('day').values_list('day', 'contribution'))
-            return complete_report(owner, rows, first, last, actor, work.filter(dirty=True).exists())
+            combined_rows = sorted(
+                [*sealed_rows.items(), *ready_unsealed.items()],
+                key=lambda item: item[0],
+            )
+            return complete_report(owner, combined_rows, first, last, actor,
+                                   work.filter(dirty=True, sealed=False).exists())
     # A missing/replaced synchronized summary can coexist with a clean local
     # queue entry. Re-enqueue only if it is still missing after the snapshot.
     from django.db.models import Exists
     matching = ResidentAnalyticsDay.objects.filter(pk=OuterRef('pk'), owner_id=owner, day=OuterRef('day'),
                                                    version=VERSION, digest=OuterRef('verified_digest'))
-    work.filter(dirty=False).filter(~Exists(matching)).update(dirty=True, verified_digest='', after=timezone.now())
+    work.filter(dirty=False, sealed=False).filter(~Exists(matching)).update(
+        dirty=True, verified_digest='', after=timezone.now())
     return {'archivePending': True, 'readyDays': ready_count, 'totalDays': len(days)}
 
 
@@ -93,7 +228,7 @@ def publish(work, data):
     from ..farm_gate import farm_gate
     with farm_gate(), transaction.atomic():
         current = ResidentAnalyticsWork.objects.select_for_update().filter(pk=work.pk, after=work.after).first()
-        if not current:
+        if not current or current.sealed:
             return
         if current.scope_generation != work.scope_generation:
             current.after = timezone.now()

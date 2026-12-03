@@ -134,6 +134,17 @@ def merge_records(base, local_data, local_revisions, remote, *, resolutions=None
         remote_rev = remote_revisions.get(key, {'deleted': True, 'hash': ''})
         local_changed = revision_changed(base_rev, local_rev)
         remote_changed = revision_changed(base_rev, remote_rev)
+        local_item, remote_item = local_map.get(key), remote_map.get(key)
+        if key.startswith('system_settings.agenttokenusagedaily:') and local_item and remote_item:
+            from system_settings.token_usage.sync import merge_daily_usage
+            winner = revision_winner(local_rev, remote_rev)
+            item = merge_daily_usage(remote_item if winner is remote_rev else local_item,
+                                     base_data.get(key), local_item, remote_item)
+            if item is not None:
+                result.append(item)
+                result_revisions[key] = {**winner, 'hash': canonical_hash(item['fields'])}
+                summary['updated'] += int(local_changed or remote_changed)
+                continue
         choice = chosen.get(key) or choice_default
         winner, is_conflict = pick_revision(local_changed, remote_changed, local_rev, remote_rev, choice)
         if is_conflict:

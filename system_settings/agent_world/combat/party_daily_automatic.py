@@ -102,11 +102,18 @@ def _run_loop(stop):
             if not more:
                 from .retention_cleanup import cleanup_batch
                 from .retention_policy import InvalidRetentionWindow
+                from ..maintenance.policy import archive_enabled
                 try:
                     cleaned = cleanup_batch()
                 except InvalidRetentionWindow as exc:
                     logger.warning('%s', exc)
                     cleaned = None
+                except ValueError as exc:
+                    if archive_enabled():
+                        logger.debug('深度归档启用后跳过旧回合清理校验：%s', exc)
+                        cleaned = None
+                    else:
+                        raise
                 if cleaned and cleaned['blocked']:
                     logger.warning('仍有未核对的已结束战斗，暂停全部回合清理：%s', cleaned['backlog'])
                 elif cleaned and cleaned['cleaned']:

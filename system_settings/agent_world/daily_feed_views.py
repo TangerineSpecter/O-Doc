@@ -91,6 +91,13 @@ class DailyFeedView(APIView):
             total = len(filtered[:size])
             shown = filtered[:size]
             has_more = len(filtered) > size
+        from datetime import timedelta
+        from .analytics.models import ResidentAnalyticsDay
+        from .maintenance.policy import load_policy
+        policy = load_policy()
+        detail_archived_before = None
+        if policy.enabled and ResidentAnalyticsDay.objects.filter(owner_id=owner, sealed=True).exists():
+            detail_archived_before = (today - timedelta(days=policy.world_detail_days)).isoformat()
         return success_result({
             'date': selected_day.isoformat() if selected_day else today.isoformat(), 'items': page_items(shown, owner),
             'nextCursor': f"{shown[-1]['occurredAt']}|{shown[-1]['id']}" if has_more and shown else None,
@@ -98,4 +105,5 @@ class DailyFeedView(APIView):
             'total': total, 'allTotal': global_total,
             'counts': counts,
             'actorCounts': actor_counts,
+            'detailArchivedBefore': detail_archived_before,
         })

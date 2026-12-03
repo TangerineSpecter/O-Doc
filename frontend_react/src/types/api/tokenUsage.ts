@@ -21,6 +21,8 @@ export interface TokenSummary extends TokenMetrics {
     hours?: (TokenMetrics & {hour: string})[];
     agents: {agentKey: string; name: string}[];
     tasks: {taskKey: string; name: string}[];
+    detailArchived?: boolean;
+    archivedBefore?: string | null;
 }
 export interface TokenFilters {
     all?: '1'; start_date?: string; end_date?: string;
@@ -33,8 +35,8 @@ export interface TokenRequest {
     inputTokens: number | null; outputTokens: number | null; totalTokens: number | null;
     cachedTokens: number | null; reasoningTokens: number | null;
 }
-export interface TokenGroups {items: TokenGroup[]; total: number; page: number; hasMore: boolean; unassigned?: UnassignedTokenUsage | null}
-export interface TokenRequests {items: TokenRequest[]; nextCursor: string | null; hasMore: boolean}
+export interface TokenGroups {items: TokenGroup[]; total: number; page: number; hasMore: boolean; unassigned?: UnassignedTokenUsage | null; detailArchived?: boolean; archivedBefore?: string | null}
+export interface TokenRequests {items: TokenRequest[]; nextCursor: string | null; hasMore: boolean; detailArchived?: boolean; archivedBefore?: string | null}
 export interface TokenRequestContent {
     available: boolean;
     reason?: 'disabled' | 'expired' | 'not_found' | 'unreadable' | 'invalid' | 'incomplete' | 'other_device';

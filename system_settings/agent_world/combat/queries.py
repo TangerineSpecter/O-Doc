@@ -79,7 +79,11 @@ def profile_view(owner,agent):
     for item in equipment_items:
         item['market_listed'] = item['id'] in listed_ids
         item['market_listing_id'] = listed_ids.get(item['id'])
-    discovered_equipment=set(EquipmentInstance.objects.filter(owner_id=owner,actor_id=agent.pk).order_by().values_list('template_id',flat=True).distinct())
+    stored_discoveries = profile.discoveries if profile and isinstance(profile.discoveries, dict) else {}
+    discovered_equipment = {str(x) for x in stored_discoveries.get('equipment', []) if x}
+    discovered_equipment.update(
+        EquipmentInstance.objects.filter(owner_id=owner, actor_id=agent.pk).order_by().values_list('template_id', flat=True).distinct()
+    )
     for item in equipment_items:
         snapshot=item.get('snapshot') or {}
         template=catalog.index['equipment_templates'].get(item['template_id'])
@@ -107,7 +111,8 @@ def profile_view(owner,agent):
         from .idle_recovery import project
         resources = project(profile.hp, profile.mp, int(derived['hp_max']), int(derived['mp_max']),
                             profile.recovered_at, profile.rest_until)
-    encountered,defeated=set(),set()
+    encountered = {str(x) for x in stored_discoveries.get('encountered', []) if x}
+    defeated = {str(x) for x in stored_discoveries.get('defeated', []) if x}
     for encounter in CombatEncounter.objects.filter(owner_id=owner,actor_id=agent.pk).values('monster','result'):
         monster=encounter['monster']
         ids={u['id'] for u in monster.get('monsters',[]) if u.get('id')} or {monster.get('id')}
@@ -209,8 +214,15 @@ def snapshot(run,cursor=0,limit=100):
 
 
 def history(owner,actor,page=1):
+    from ..maintenance.policy import load_policy
     rows=Exploration.objects.filter(owner_id=owner,actor_id=actor).order_by('-created_at','-id')
-    return {'list':list(rows.values('id','status','phase','elapsed_seconds','duration_seconds','result','created_at','ended_at')[(page-1)*20:page*20]),'total':rows.count(),'page':page}
+    policy = load_policy()
+    return {
+        'list': list(rows.values('id','status','phase','elapsed_seconds','duration_seconds','result','created_at','ended_at')[(page-1)*20:page*20]),
+        'total': rows.count(),
+        'page': page,
+        'retained_battle_limit': policy.combat_keep_battles if policy.enabled else None,
+    }
 
 
 def config(owner):

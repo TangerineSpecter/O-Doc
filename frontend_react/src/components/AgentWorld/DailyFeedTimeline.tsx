@@ -322,7 +322,11 @@ export default function DailyFeedTimeline({actorId, residents, onOpen, onSummary
                 ? <div ref={loadMoreRef} className="flex min-h-16 items-center justify-center py-4">
                     {feed.loadingMore ? <StarLoader variant="pill" size="sm" message="正在加载更早的活动…"/> : <span className="text-xs text-slate-400">向下滚动加载更多</span>}
                 </div>
-                : <p className="py-4 text-center text-xs text-slate-400">已经到底了，暂无更多活动</p>}
+                : <p className="py-4 text-center text-xs text-slate-400">
+                    {feed.result?.detailArchivedBefore
+                        ? `已经到底了 · ${feed.result.detailArchivedBefore} 之前的过程明细已归档，历史统计请查看居民统计`
+                        : '已经到底了，暂无更多活动'}
+                </p>}
         </div> : <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-10 text-center text-sm text-slate-500">暂无{category === 'all' ? '' : tabs.find(tab => tab.value === category)?.label}活动</div>}
     </section>;
 }
