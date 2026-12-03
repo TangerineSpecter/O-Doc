@@ -2,6 +2,8 @@ import request from '../utils/request';
 import type {
     BatchDeleteMemosResult,
     CreateMemoParams,
+    MemoImportPreview,
+    MemoImportResult,
     MemoItem,
     MemoKnowledgeGraph,
     MemoKnowledgeGraphParams,
@@ -12,6 +14,8 @@ import type {
 export type {
     BatchDeleteMemosResult,
     CreateMemoParams,
+    MemoImportPreview,
+    MemoImportResult,
     MemoItem,
     MemoKnowledgeGraph,
     MemoKnowledgeGraphParams,
@@ -50,4 +54,17 @@ export const deleteMemo = (memoId: string) => {
 
 export const batchDeleteMemos = (memoIds: string[]) => {
     return request.post<any, BatchDeleteMemosResult>('/memo/batch_delete', {memo_ids: memoIds});
+};
+
+export const previewMemoImport = (file: File) => {
+    const body = new FormData();
+    body.append('file', file);
+    return request.post<unknown, MemoImportPreview>('/memo/import/preview', body);
+};
+
+export const importMemos = (file: File, rowNumbers: number[]) => {
+    const body = new FormData();
+    body.append('file', file);
+    for (const row of rowNumbers) body.append('rows', String(row));
+    return request.post<unknown, MemoImportResult>('/memo/import', body);
 };

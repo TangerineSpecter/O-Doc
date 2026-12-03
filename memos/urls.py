@@ -1,5 +1,6 @@
 from django.urls import path
 
+from .import_views import MemoImportView
 from .views import (
     MemoBatchDeleteView,
     MemoCreateView,
@@ -27,6 +28,8 @@ urlpatterns = [
     path('list', MemoListView.as_view(), name='memo_list'),
     path('knowledge_graph', MemoKnowledgeGraphView.as_view(), name='memo_knowledge_graph'),
     path('sync_vectors', MemoVectorSyncView.as_view(), name='memo_sync_vectors'),
+    path('import/preview', MemoImportView.as_view(), {'preview': True}, name='memo-import-preview'),
+    path('import', MemoImportView.as_view(), name='memo-import'),
     path('create', MemoCreateView.as_view(), name='memo_create'),
     path('detail/<str:memo_id>', MemoDetailView.as_view(), name='memo_detail'),
     path('update/<str:memo_id>', MemoUpdateView.as_view(), name='memo_update'),

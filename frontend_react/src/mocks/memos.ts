@@ -1,5 +1,7 @@
+import {resolveMemoImport} from './memoImport';
 import {createRequestKey} from '../utils/requestKey';
 import type {CreateMemoParams, MemoItem} from '../types/api/memo';
+import type {SproutOptions, SproutRecord} from '../types/api/sprout';
 
 const now = new Date().toISOString();
 const earlier = new Date(Date.now() - 86400_000).toISOString();
@@ -69,6 +71,13 @@ export async function resolveMemoRoute(request: Request, empty: boolean) {
     const path = url.pathname;
     if (!path.startsWith('/api/memo/')) return undefined;
     const route = path.slice('/api/memo/'.length);
+    if (request.method === 'POST' && (route === 'import/preview' || route === 'import')) {
+        return resolveMemoImport(request, route === 'import/preview', empty, items);
+    }
+    if (request.method === 'GET') {
+        if (route === 'sprouts') return [] satisfies SproutRecord[];
+        if (route === 'sprouts/options') return {models: [], tools: []} satisfies SproutOptions;
+    }
     if (route === 'list' && request.method === 'GET') {
         const keyword = (url.searchParams.get('keyword') || '').toLowerCase();
         const creatorType = url.searchParams.get('creator_type') || '';

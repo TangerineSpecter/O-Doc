@@ -14,6 +14,7 @@ import {
     Sparkles,
     ArchiveRestore,
     Trash2,
+    Upload,
     User,
     Users,
     X,
@@ -27,6 +28,7 @@ import ConfirmationModal from '../components/common/ConfirmationModal';
 import {useToast} from '../components/common/ToastProvider';
 import KnowledgeGraphPanel from '../components/Memos/KnowledgeGraphPanel';
 import MemoEditModal from '../components/Memos/MemoEditModal';
+import MemoImportModal from '../components/Memos/MemoImportModal';
 import MemoCard from '../components/Memos/MemoCard';
 import MemoShareModal from '../components/Memos/MemoShareModal';
 import MemosSidebar from '../components/Memos/MemosSidebar';
@@ -74,6 +76,7 @@ const remarkSoftLineBreaks = () => {
 
 export default function MemosPage() {
     const navigate = useNavigate();
+    const [importOpen, setImportOpen] = useState(false);
     const [memos, setMemos] = useState<MemoItem[]>([]);
     const [content, setContent] = useState('');
     const [tag, setTag] = useState('');
@@ -725,6 +728,18 @@ export default function MemosPage() {
                 type="danger"
             />
 
+            {importOpen && (
+                <MemoImportModal
+                    onClose={() => setImportOpen(false)}
+                    onImported={result => {
+                        setImportOpen(false);
+                        showToast(result.skippedCount
+                            ? `已导入 ${result.importedCount} 条闪念，跳过 ${result.skippedCount} 条`
+                            : `已导入 ${result.importedCount} 条闪念`, 'success');
+                        void fetchMemos();
+                    }}
+                />
+            )}
             {sharingMemo && <MemoShareModal memo={sharingMemo} author={getMemoCreatorMeta(sharingMemo).name} onClose={() => setSharingMemo(null)} />}
 
             {editingMemo && (
@@ -929,6 +944,16 @@ export default function MemosPage() {
 
                         {viewMode === 'feed' && (
                             <div className="flex flex-wrap items-center gap-2">
+                                {!batchMode && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setImportOpen(true)}
+                                        className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 transition hover:border-orange-200 hover:text-orange-700"
+                                    >
+                                        <Upload className="h-3.5 w-3.5" />
+                                        <span>批量导入</span>
+                                    </button>
+                                )}
                                 {batchMode ? (
                                     <div className="flex flex-wrap items-center gap-2 rounded-xl border border-orange-200 bg-orange-50/70 px-2.5 py-1.5">
                                         <button

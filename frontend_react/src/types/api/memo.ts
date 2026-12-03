@@ -87,3 +87,22 @@ export interface MemoVectorSyncResult {
     totalCount: number;
     syncedCount: number;
 }
+
+export type MemoImportRow = {
+    rowNumber: number;
+} & (
+    | {status: 'ready' | 'duplicate'; content: string; tag: string}
+    | {status: 'invalid'; message: string}
+);
+
+export interface MemoImportPreview {
+    rows: MemoImportRow[];
+    readyCount: number;
+    duplicateCount: number;
+    invalidCount: number;
+}
+
+export interface MemoImportResult {
+    importedCount: number;
+    skippedCount: number;
+}
