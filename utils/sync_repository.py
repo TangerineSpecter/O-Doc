@@ -50,8 +50,10 @@ class SnapshotRepository:
             with tempfile.NamedTemporaryFile(mode='w+', encoding='utf-8', delete=False, suffix='.json') as tmp:
                 json.dump(payload, tmp, ensure_ascii=False, sort_keys=True)
                 tmp_path = tmp.name
+            size = os.path.getsize(tmp_path)
             if not self.client.upload_file(tmp_path, remote_path):
                 raise SyncError(f'写入远端快照失败：{remote_path}')
+            return size
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)

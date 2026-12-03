@@ -47,7 +47,7 @@ def _validate_source(data,meta=None,*,allow_exploration_review_mismatch=False):
         retained = row.get('retained_for_adventure', False)
         if type(retained) is not bool:
             raise SyncError('备用装备状态无效')
-        if retained and (not meta or meta.get('combat_schema_version', 0) < 17):
+        if retained and meta is not None and meta.get('combat_schema_version', 0) < 17:
             raise SyncError('备用装备需要战斗同步17')
     profiles={pk:r for (model,pk),r in rows.items() if model==PROFILE}
     if meta and meta.get('combat_actors') is not None and set(meta['combat_actors'])!=set(profiles):raise SyncError('战斗快照缺少居民业务数据')
@@ -222,10 +222,10 @@ def _validate_source(data,meta=None,*,allow_exploration_review_mismatch=False):
                         or not isinstance(payload.get('decision_source'),str)):
                     raise SyncError('探索装备决定缺少装备来源')
                 if payload['action'] == 'keep':
-                    if not meta or meta.get('combat_schema_version', 0) < 17 or expected_gear[equipment_id].get('slot') != 'weapon':
+                    if (meta is not None and meta.get('combat_schema_version', 0) < 17) or expected_gear[equipment_id].get('slot') != 'weapon':
                         raise SyncError('备用装备决定无效')
                     expected_retained.add(equipment_id)
-                elif payload['action'] == 'defer' and (not meta or meta.get('combat_schema_version', 0) < 17):
+                elif payload['action'] == 'defer' and meta is not None and meta.get('combat_schema_version', 0) < 17:
                     raise SyncError('装备延后决定需要战斗同步17')
                 elif payload['action'] in ('sell', 'list'):
                     expected_retained.discard(equipment_id)

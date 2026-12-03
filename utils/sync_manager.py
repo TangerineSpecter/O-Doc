@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from system_performance.instrumentation import monitored_task
 
+import io
 import json
 import os
 import shutil
@@ -89,7 +90,7 @@ class SyncManager:
         )
         self.media = SnapshotMedia(self.remote)
         self.models = SnapshotModels(self.TARGET_APPS)
-        self.exporter = SnapshotExporter(self.models, lambda: self.get_current_app_version())
+        self.exporter = SnapshotExporter(self.models, lambda: self.get_current_app_version(), self._guard_integrity)
         self.restorer = SnapshotRestorer(
             self.models, lambda version: self.is_remote_version_older(version), self._guard_integrity,
         )
@@ -215,7 +216,14 @@ class SyncManager:
         validate_resident_analytics_version(remote_meta)
         from system_settings.agent_world.market_strategy_sync import validate_version
         validate_version(remote_meta)
-        travel_sync.validate(remote_meta)
+        if allow_older:
+            marker = (remote_meta or {}).get(travel_sync.META_KEY)
+            if marker is not None:
+                schema = marker.get('schema', 1) if isinstance(marker, dict) else None
+                if type(schema) is not int or schema > 1:
+                    raise NonRetryableSyncError('旅行城市目录版本过新或格式无效，请升级客户端')
+        else:
+            travel_sync.validate(remote_meta)
         from system_settings.agent_world.blacksmith_sync import validate_version as validate_blacksmith_version
         validate_blacksmith_version(remote_meta)
         from quant.sync import SCHEMA_VERSION as quant_schema_version
@@ -344,7 +352,10 @@ class SyncManager:
             validate_source as validate_cooking,
             metadata as cooking_metadata,
         )
-        from system_settings.agent_world.combat.sync import validate_source as validate_combat
+        from system_settings.agent_world.combat.sync import (
+            validate_source as validate_combat,
+            metadata as combat_metadata,
+        )
         from system_settings.agent_world.memory.sync import (
             validate_source as validate_memories,
             metadata as memory_metadata,
@@ -362,7 +373,7 @@ class SyncManager:
         validate_life(data)
         validate_crops(data)
         validate_cooking(data, cooking_metadata(data))
-        validate_combat(data)
+        validate_combat(data, combat_metadata(data))
         validate_memories(data, memory_metadata(data))
         validate_names(data)
 
@@ -541,13 +552,13 @@ class SyncManager:
         validate_quant(data, meta)
         self._guard_integrity('农场', lambda: validate_crops(data, meta), relax=relax_integrity)
         from system_settings.agent_world.lottery_sync import validate_source as validate_lottery
-        validate_lottery(data, meta)
+        self._guard_integrity('抽奖', lambda: validate_lottery(data, meta), relax=relax_integrity)
         from system_settings.agent_world.tournament_sync import validate_source as validate_tournaments
-        validate_tournaments(data, meta)
+        self._guard_integrity('武道大会', lambda: validate_tournaments(data, meta), relax=relax_integrity)
         from system_settings.agent_world.fishing.sync import validate_source as validate_fishing
-        validate_fishing(data, meta)
+        self._guard_integrity('钓鱼', lambda: validate_fishing(data, meta), relax=relax_integrity)
         from system_settings.agent_world.market_strategy_sync import validate_source as validate_strategy
-        validate_strategy(data, meta)
+        self._guard_integrity('库存策略', lambda: validate_strategy(data, meta), relax=relax_integrity)
         revisions = self.remote.read_json(self.remote.snapshot_path(snapshot_id, 'revisions.json'), required=True)
         self._guard_integrity('旅行目录', lambda: travel_sync.validate_revisions(meta, revisions), relax=relax_integrity)
         return {
@@ -566,8 +577,23 @@ class SyncManager:
             travel_sync.record_missing()
         device_id = get_device_id()
         states = {
-            revision_key(state.model_label, state.object_pk): state
-            for state in SyncEntityState.objects.all()
+            revision_key(model_label, object_pk): (
+                row_id,
+                content_hash,
+                revision_at,
+                origin_device,
+                is_deleted,
+            )
+            for row_id, model_label, object_pk, content_hash, revision_at, origin_device, is_deleted
+            in SyncEntityState.objects.values_list(
+                'id',
+                'model_label',
+                'object_pk',
+                'content_hash',
+                'revision_at',
+                'origin_device',
+                'is_deleted',
+            ).iterator(chunk_size=5000)
         }
         revisions = {}
         to_create = []
@@ -575,28 +601,37 @@ class SyncManager:
         now = timezone.now()
 
         for key, item in item_map(data_list).items():
-            state = states.get(key)
+            entry = states.get(key)
             item_hash = canonical_hash(item.get('fields') or {})
-            if state is None:
+            if entry is None:
                 # 身份本身可以带冒号（username:、skill:），只能从左边拆一次。
                 model_label, pk = key.split(':', 1)
                 rev_at = self._item_revision_at(item)
-                state = SyncEntityState(
+                to_create.append(SyncEntityState(
                     model_label=model_label, object_pk=pk, content_hash=item_hash,
                     revision_at=rev_at, origin_device=device_id, is_deleted=False,
-                )
-                to_create.append(state)
-                states[key] = state
-            elif state.content_hash != item_hash or state.is_deleted:
-                state.content_hash = item_hash
-                state.is_deleted = False
-                state.revision_at = now
-                state.origin_device = device_id
-                to_update.append(state)
+                ))
+                entry = (None, item_hash, rev_at, device_id, False)
+                states[key] = entry
+            else:
+                row_id, old_hash, rev_at, origin_device, is_deleted = entry
+                if old_hash != item_hash or is_deleted:
+                    rev_at = now
+                    origin_device = device_id
+                    if row_id is not None:
+                        to_update.append(SyncEntityState(
+                            pk=row_id,
+                            content_hash=item_hash,
+                            is_deleted=False,
+                            revision_at=now,
+                            origin_device=device_id,
+                            updated_at=now,
+                        ))
+                    states[key] = (row_id, item_hash, rev_at, origin_device, False)
             revisions[key] = {
                 'hash': item_hash,
-                'revision_at': state.revision_at.isoformat(),
-                'origin_device': state.origin_device or device_id,
+                'revision_at': entry[2].isoformat() if entry[1] == item_hash and not entry[4] else rev_at.isoformat(),
+                'origin_device': (entry[3] if entry[1] == item_hash and not entry[4] else origin_device) or device_id,
                 'deleted': False,
             }
 
@@ -609,12 +644,12 @@ class SyncManager:
                 batch_size=1000,
             )
 
-        for key, state in states.items():
-            if state.is_deleted:
+        for key, entry in states.items():
+            if entry[4]:
                 revisions[key] = {
-                    'hash': state.content_hash,
-                    'revision_at': state.revision_at.isoformat(),
-                    'origin_device': state.origin_device or device_id,
+                    'hash': entry[1],
+                    'revision_at': entry[2].isoformat(),
+                    'origin_device': entry[3] or device_id,
                     'deleted': True,
                 }
         return revisions
@@ -638,45 +673,46 @@ class SyncManager:
     ):
         """返回不丢失双方独有记录的合并结果及新修订清单。
 
-        relax_integrity 时，农场窗口、生活摘要、居民记忆来源等不再中断合并。
+        relax_integrity 时，Agent 世界领域完整性与冲突校验不再中断合并。
         resolutions 里用户点名的记录优先于自动胜出规则。
         """
         self._integrity_warnings = []
+
+        def guard(label, fn):
+            return self._guard_integrity(label, fn, relax=relax_integrity)
+
         from copy import deepcopy
         from system_settings.agent_world.stamina_settings import validate_snapshot as validate_stamina
-        validate_stamina(local_data)
-        validate_stamina(remote.get('data') or [])
+        guard('体力设置', lambda: validate_stamina(local_data))
+        guard('体力设置', lambda: validate_stamina(remote.get('data') or []))
         from system_settings.agent_world.combat.history_snapshot import normalize_source, compact_source
         remote = deepcopy(remote)
         if (remote.get('meta') or {}).get('combat_schema_version', 0) < 8:
             remote['data'] = compact_source(normalize_source(remote.get('data') or []))
 
-        def guard(label, fn):
-            return self._guard_integrity(label, fn, relax=relax_integrity)
-
         guard('旅行目录', lambda: travel_sync.validate(remote.get('meta')))
         guard('旅行目录', lambda: travel_sync.validate((base or {}).get('meta')))
         from system_settings.agent_world.lottery_sync import validate_source as validate_lottery, validate_conflicts as lottery_conflicts, refresh_merged as refresh_lottery
-        validate_lottery(local_data)
+        guard('抽奖', lambda: validate_lottery(local_data))
         from system_settings.agent_world.fishing.sync import validate_source as validate_fishing
-        validate_fishing(local_data)
-        validate_lottery(remote.get('data') or [], remote.get('meta'))
-        validate_fishing(remote.get('data') or [], remote.get('meta'))
-        lottery_conflicts(local_data, remote.get('data') or [])
+        guard('钓鱼', lambda: validate_fishing(local_data))
+        guard('抽奖', lambda: validate_lottery(remote.get('data') or [], remote.get('meta')))
+        guard('钓鱼', lambda: validate_fishing(remote.get('data') or [], remote.get('meta')))
+        guard('抽奖冲突', lambda: lottery_conflicts(local_data, remote.get('data') or []))
         from system_settings.agent_world.tournament_sync import validate_source as validate_tournaments, validate_conflicts as tournament_conflicts
-        validate_tournaments(local_data)
-        validate_tournaments(remote.get('data') or [], remote.get('meta'))
-        tournament_conflicts(local_data, remote.get('data') or [])
+        guard('武道大会', lambda: validate_tournaments(local_data))
+        guard('武道大会', lambda: validate_tournaments(remote.get('data') or [], remote.get('meta')))
+        guard('武道大会冲突', lambda: tournament_conflicts(local_data, remote.get('data') or []))
         from system_settings.agent_world.blacksmith_sync import validate_source as validate_blacksmith, validate_conflicts as blacksmith_conflicts
-        validate_blacksmith(local_data)
-        validate_blacksmith(remote.get('data') or [], remote.get('meta'))
-        blacksmith_conflicts(local_data, remote.get('data') or [])
+        guard('铁匠', lambda: validate_blacksmith(local_data))
+        guard('铁匠', lambda: validate_blacksmith(remote.get('data') or [], remote.get('meta')))
+        guard('铁匠冲突', lambda: blacksmith_conflicts(local_data, remote.get('data') or []))
         from system_settings.agent_world.fishing.sync import validate_conflicts as fishing_conflicts
-        fishing_conflicts(local_data, remote.get('data') or [])
+        guard('钓鱼冲突', lambda: fishing_conflicts(local_data, remote.get('data') or []))
         from system_settings.agent_world.life_snapshot import validate_source, refresh_merged_integrity
         from system_settings.agent_world.market_strategy_sync import validate_source as validate_strategy
-        validate_strategy(local_data)
-        validate_strategy(remote.get('data') or [], remote.get('meta'))
+        guard('库存策略', lambda: validate_strategy(local_data))
+        guard('库存策略', lambda: validate_strategy(remote.get('data') or [], remote.get('meta')))
         guard('生活', lambda: validate_source(local_data))
         guard('生活', lambda: validate_source(remote.get('data') or []))
         from system_settings.agent_world.farm_quality_sync import validate_source as validate_crop_source
@@ -688,17 +724,23 @@ class SyncManager:
         from system_settings.agent_world.alchemy_quality_sync import validate_source as validate_alchemy_source, metadata as alchemy_metadata
         guard('炼金', lambda: validate_alchemy_source(local_data, alchemy_metadata(local_data)))
         guard('炼金', lambda: validate_alchemy_source(remote.get('data') or [], remote.get('meta')))
-        from system_settings.agent_world.combat.sync import validate_source as validate_combat, validate_catalog_conflicts
+        from system_settings.agent_world.combat.sync import (
+            metadata as combat_metadata,
+            validate_catalog_conflicts,
+            validate_source as validate_combat,
+        )
         from system_settings.agent_world.food_sync import validate_import as validate_food_import
-        validate_food_import(remote.get('data') or [], remote.get('meta'))
-        validate_combat(local_data, allow_exploration_review_mismatch=relax_integrity)
-        validate_combat(remote.get('data') or [], remote.get('meta'), allow_exploration_review_mismatch=relax_integrity)
+        guard('美食冒险', lambda: validate_food_import(remote.get('data') or [], remote.get('meta')))
+        guard('战斗', lambda: validate_combat(local_data, combat_metadata(local_data), allow_exploration_review_mismatch=relax_integrity))
+        guard('战斗', lambda: validate_combat(remote.get('data') or [], remote.get('meta'), allow_exploration_review_mismatch=relax_integrity))
         from system_settings.agent_world.combat.retention_merge import reconcile as reconcile_retention
-        base, local_data, local_revisions, remote = reconcile_retention(base, local_data, local_revisions, remote)
+        reconciled = guard('战斗归档合并', lambda: reconcile_retention(base, local_data, local_revisions, remote))
+        if reconciled is not None:
+            base, local_data, local_revisions, remote = reconciled
         from system_settings.agent_world.combat.party_daily_sync import validate_conflicts as daily_conflicts
-        daily_conflicts(local_data, remote.get('data') or [])
+        guard('组队日常结算', lambda: daily_conflicts(local_data, remote.get('data') or []))
         from system_settings.agent_world.combat.solo_settlement_sync import validate_conflicts as solo_conflicts
-        solo_conflicts(local_data, remote.get('data') or [])
+        guard('个人冒险结算', lambda: solo_conflicts(local_data, remote.get('data') or []))
         guard('战斗目录', lambda: validate_catalog_conflicts(local_data, remote.get('data') or []))
         # 老全量快照中的原始默认城市只代表共享种子，不代表用户编辑或删除。
         if travel_sync.enabled() or (remote.get('meta') or {}).get(travel_sync.META_KEY):
@@ -709,20 +751,30 @@ class SyncManager:
                 base_data, base_revisions = travel_sync.compact(base.get('data') or [], base.get('revisions') or {})
                 base = {**base, 'data': base_data, 'revisions': base_revisions}
         from system_settings.agent_world.combat import archive as combat_archive
-        archive_markers = combat_archive.merged_markers(
-            [local_data, remote.get('data') or [], (base or {}).get('data') or []]
+        archive_markers = guard(
+            '战斗归档边界',
+            lambda: combat_archive.merged_markers([local_data, remote.get('data') or [], (base or {}).get('data') or []]),
         )
         if archive_markers:
-            combat_archive.require_reconciled_sources(
-                [local_data, remote.get('data') or [], (base or {}).get('data') or []], archive_markers)
-            local_data, local_revisions = combat_archive.compact(local_data, local_revisions, archive_markers)
-            remote_data, remote_revisions = combat_archive.compact(
-                remote.get('data') or [], remote.get('revisions') or {}, archive_markers)
-            remote = {**remote, 'data': remote_data, 'revisions': remote_revisions}
-            if base:
-                base_data, base_revisions = combat_archive.compact(
-                    base.get('data') or [], base.get('revisions') or {}, archive_markers)
-                base = {**base, 'data': base_data, 'revisions': base_revisions}
+            reconciled_ok = guard(
+                '战斗归档来源',
+                lambda: (
+                    combat_archive.require_reconciled_sources(
+                        [local_data, remote.get('data') or [], (base or {}).get('data') or []],
+                        archive_markers,
+                    ),
+                    True,
+                )[1],
+            )
+            if reconciled_ok:
+                local_data, local_revisions = combat_archive.compact(local_data, local_revisions, archive_markers)
+                remote_data, remote_revisions = combat_archive.compact(
+                    remote.get('data') or [], remote.get('revisions') or {}, archive_markers)
+                remote = {**remote, 'data': remote_data, 'revisions': remote_revisions}
+                if base:
+                    base_data, base_revisions = combat_archive.compact(
+                        base.get('data') or [], base.get('revisions') or {}, archive_markers)
+                    base = {**base, 'data': base_data, 'revisions': base_revisions}
         from system_settings.agent_world.memory.sync import validate_source as validate_memories, metadata as memory_metadata, merge_aggregates
         guard('居民记忆', lambda: validate_memories(local_data, memory_metadata(local_data)))
         guard('居民记忆', lambda: validate_memories(remote.get('data') or [], remote.get('meta')))
@@ -743,40 +795,55 @@ class SyncManager:
                 self._integrity_warnings.append(f'居民记忆合并：{exc}')
         else:
             merge_aggregates(result, result_revisions, local_data, remote.get('data') or [], local_revisions, remote_revisions)
-        refresh_lottery(result, result_revisions)
+        guard('抽奖刷新', lambda: refresh_lottery(result, result_revisions))
         from system_settings.agent_world.tournament_sync import refresh_merged as refresh_tournaments
-        refresh_tournaments(result, result_revisions)
+        guard('武道大会刷新', lambda: refresh_tournaments(result, result_revisions))
         from system_settings.agent_world.blacksmith_sync import refresh_merged as refresh_blacksmith
-        refresh_blacksmith(result, result_revisions)
+        guard('铁匠刷新', lambda: refresh_blacksmith(result, result_revisions))
         from system_settings.agent_world.fishing.sync import refresh_merged as refresh_fishing
-        refresh_fishing(result, result_revisions)
+        guard('钓鱼刷新', lambda: refresh_fishing(result, result_revisions))
         guard('居民记忆', lambda: validate_memories(result, memory_metadata(result)))
         guard('生活摘要', lambda: refresh_merged_integrity(result, result_revisions))
         from system_settings.agent_archive_sync import validate_names
         guard('居民名称', lambda: validate_names(result))
         # 严格合并仍拒绝半份烹饪链。放宽时保留两边已经合并的记录，稍后再整理摘要。
         from system_settings.agent_world.food_sync import validate_source as validate_food
-        validate_food(result)
-        validate_strategy(result)
+        guard('美食冒险', lambda: validate_food(result))
+        guard('库存策略', lambda: validate_strategy(result))
         guard('烹饪', lambda: validate_cooking_source(result, cooking_metadata(result)))
-        validate_combat(result, allow_exploration_review_mismatch=relax_integrity)
+        guard('战斗', lambda: validate_combat(result, combat_metadata(result), allow_exploration_review_mismatch=relax_integrity))
         summary['integrity_warnings'] = list(self._integrity_warnings)
         return result, result_revisions, summary
 
 
-    def publish_v2_snapshot(self, *, source, runner_id='', base_snapshot_id='', previous_media=None, data_list=None, revisions=None, report=None):
+    def publish_v2_snapshot(
+        self, *, source, runner_id='', base_snapshot_id='', previous_media=None,
+        data_list=None, revisions=None, report=None, relax_integrity=False,
+    ):
         require_sync_unprotected()
         if self.remote.client is None:
             raise SyncError('v2 远端快照需要已配置备份服务')
         snapshot_id = uuid.uuid4().hex
-        data_list = data_list if data_list is not None else self.build_snapshot_data(compact_travel=True)
+        data_list = data_list if data_list is not None else self.build_snapshot_data(
+            compact_travel=True,
+            relax_integrity=relax_integrity,
+            allow_exploration_review_mismatch=relax_integrity,
+        )
         revisions = revisions if revisions is not None else self._build_revision_manifest(data_list)
         sparse_cities = travel_sync.enabled()
         if sparse_cities:
             data_list, revisions = travel_sync.compact(data_list, revisions)
         from system_settings.agent_world.combat import archive as combat_archive
-        combat_archive.require_reconciled_sources([data_list], combat_archive.markers(data_list))
-        data_list, revisions = combat_archive.compact(data_list, revisions)
+
+        def guard(label, fn):
+            return self._guard_integrity(label, fn, relax=relax_integrity)
+
+        reconciled_ok = guard(
+            '战斗归档来源',
+            lambda: (combat_archive.require_reconciled_sources([data_list], combat_archive.markers(data_list)), True)[1],
+        )
+        if reconciled_ok:
+            data_list, revisions = combat_archive.compact(data_list, revisions)
         from system_settings.agent_world.combat.party_daily_sync import COVERAGE, DAY, SETTLEMENT
         from system_settings.agent_world.combat.solo_settlement import SETTLEMENT as SOLO_SETTLEMENT
         if any(row.get('model') in (COVERAGE, DAY, SETTLEMENT, SOLO_SETTLEMENT) for row in data_list):
@@ -784,11 +851,18 @@ class SyncManager:
             # Never publish a daily contribution without revalidating the full
             # combat chains and the surviving party facts.
             from system_settings.agent_world.combat.sync import metadata as combat_metadata, validate_source as validate_combat
-            validate_combat(data_list, combat_metadata(data_list))
+            guard(
+                '战斗',
+                lambda: validate_combat(
+                    data_list,
+                    combat_metadata(data_list),
+                    allow_exploration_review_mismatch=relax_integrity,
+                ),
+            )
         from system_settings.agent_world.fishing.daily_sync import COVERAGE as FISHING_COVERAGE, DAY as FISHING_DAY
         if any(row.get('model') in (FISHING_COVERAGE, FISHING_DAY) for row in data_list):
             from system_settings.agent_world.fishing.sync import metadata as fishing_metadata, validate_source as validate_fishing
-            validate_fishing(data_list, fishing_metadata(data_list))
+            guard('钓鱼', lambda: validate_fishing(data_list, fishing_metadata(data_list)))
         media = self.media.build_v2_media_manifest(previous_media)
         if callable(report):
             report(
@@ -818,18 +892,24 @@ class SyncManager:
             'media_bytes': sum(item.get('size', 0) for item in media.values()),
             'index_digest': index_digest,
         }
+        if callable(report):
+            report('正在写入数据、修订与媒体清单。', 94)
+        data_bytes = self.remote.write_json(data_list, self.remote.snapshot_path(snapshot_id, 'data_index.json'))
+        revisions_bytes = self.remote.write_json(revisions, self.remote.snapshot_path(snapshot_id, 'revisions.json'))
+        media_manifest_bytes = self.remote.write_json(media, self.remote.snapshot_path(snapshot_id, 'media_manifest.json'))
         # Logical size of a complete restore point. Media blobs are shared across
         # snapshots, so this is not the extra physical space consumed remotely.
-        payload_bytes = sum(self._json_payload_size(payload) for payload in (data_list, revisions, media))
+        payload_bytes = (
+            (data_bytes if isinstance(data_bytes, int) else self._json_payload_size(data_list))
+            + (revisions_bytes if isinstance(revisions_bytes, int) else self._json_payload_size(revisions))
+            + (media_manifest_bytes if isinstance(media_manifest_bytes, int) else self._json_payload_size(media))
+        )
         snapshot_bytes = meta['media_bytes'] + payload_bytes
         while meta.get('snapshot_bytes') != snapshot_bytes:
             meta['snapshot_bytes'] = snapshot_bytes
             snapshot_bytes = meta['media_bytes'] + payload_bytes + self._json_payload_size(meta)
         if callable(report):
-            report('正在写入数据、修订、媒体清单与快照元数据。', 94)
-        self.remote.write_json(data_list, self.remote.snapshot_path(snapshot_id, 'data_index.json'))
-        self.remote.write_json(revisions, self.remote.snapshot_path(snapshot_id, 'revisions.json'))
-        self.remote.write_json(media, self.remote.snapshot_path(snapshot_id, 'media_manifest.json'))
+            report('正在写入快照元数据与指针。', 96)
         self.remote.write_json(meta, self.remote.snapshot_path(snapshot_id, 'snapshot_meta.json'))
         # This pointer is the only mutable v2 file and is written only after all snapshot files exist.
         self.remote.client.ensure_directory(self.remote.v2_dir)
@@ -870,8 +950,10 @@ class SyncManager:
             allow_exploration_review_mismatch=allow_exploration_review_mismatch,
             relax_integrity=relax_integrity,
         )
-        with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-            archive.writestr('data_index.json', json.dumps(data, ensure_ascii=False))
+        with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as archive:
+            with archive.open('data_index.json', 'w') as raw_entry:
+                with io.TextIOWrapper(raw_entry, encoding='utf-8') as text_entry:
+                    json.dump(data, text_entry, ensure_ascii=False)
             for rel_path in self.media.list_local_files(str(settings.MEDIA_ROOT)):
                 if rel_path.startswith('.sync-v2-safety/'):
                     continue
@@ -910,7 +992,7 @@ class SyncManager:
         return local_parsed > remote_parsed
 
 
-    def _read_aligned_head(self, base_snapshot_id):
+    def _read_aligned_head(self, base_snapshot_id, *, relax_integrity=False):
         """读取当前指针和媒体清单；修订摘要命中时跳过整份 revisions.json 下载。
 
         数据正文与修订清单都留到确认有变更后再下载。
@@ -931,7 +1013,7 @@ class SyncManager:
             revisions = self.remote.read_json(self.remote.snapshot_path(snapshot_id, 'revisions.json'), required=True)
             if not isinstance(revisions, dict):
                 raise SyncError('远端修订或媒体清单格式不正确')
-            travel_sync.validate_revisions(meta, revisions)
+            self._guard_integrity('旅行目录', lambda: travel_sync.validate_revisions(meta, revisions), relax=relax_integrity)
         media = self.remote.read_json(self.remote.snapshot_path(snapshot_id, 'media_manifest.json'), required=True)
         if not isinstance(media, dict):
             raise SyncError('远端修订或媒体清单格式不正确')
@@ -1073,24 +1155,38 @@ class SyncManager:
         """远端头仍是本机上次对齐的快照时，只导出并发布本机变更，不回写数据库。"""
         from article.version_service import enforce_article_version_retention
 
+        self._integrity_warnings = []
         report('本机有变更，正在导出并发布快照。', 20)
         ensure_not_aborted(should_abort)
         with self.remote.lock(runner_id, recover_owned_lock=recover_owned_remote_lock):
             pointer = self.remote.read_json(self.remote.v2_current_file) or {}
             if pointer.get('snapshot_id') != base_snapshot_id:
-                safety_backup = self.create_local_safety_backup('before-sync')
+                safety_backup = self.create_local_safety_backup(
+                    'before-sync',
+                    relax_integrity=True,
+                    allow_exploration_review_mismatch=True,
+                )
                 enforce_article_version_retention()
                 enforce_novel_revision_retention()
                 self.reconcile_missing_book_media(drop_missing_assets=False)
                 snapshot, summary = self._merge_while_locked(
-                    report, base_snapshot_id=base_snapshot_id, source=source, runner_id=runner_id, should_abort=should_abort,
+                    report,
+                    base_snapshot_id=base_snapshot_id,
+                    source=source,
+                    runner_id=runner_id,
+                    should_abort=should_abort,
+                    relax_integrity=True,
                 )
                 return snapshot, summary, safety_backup
 
             enforce_article_version_retention()
             enforce_novel_revision_retention()
             self.reconcile_missing_book_media(drop_missing_assets=False)
-            local_data = self.build_snapshot_data(compact_travel=True)
+            local_data = self.build_snapshot_data(
+                compact_travel=True,
+                relax_integrity=True,
+                allow_exploration_review_mismatch=True,
+            )
             local_revisions = self._build_revision_manifest(local_data)
             local_media = self.media.build_v2_media_manifest(head.get('media'))
             same_revisions = (
@@ -1110,8 +1206,11 @@ class SyncManager:
             snapshot = self.publish_v2_snapshot(
                 source=source, runner_id=runner_id, base_snapshot_id=base_snapshot_id,
                 previous_media=head.get('media'), data_list=local_data, revisions=local_revisions,
-                report=report,
+                report=report, relax_integrity=True,
             )
+            summary['integrity_warnings'] = list(dict.fromkeys(
+                list(summary.get('integrity_warnings') or []) + list(getattr(self, '_integrity_warnings', []))
+            ))
         return snapshot, summary, ''
 
 
@@ -1164,21 +1263,39 @@ class SyncManager:
             )
             with transaction.atomic():
                 with suspend_tracking():
-                    from system_settings.agent_world.cooking_quality_sync import metadata as cooking_metadata
-                    from system_settings.agent_world.memory.sync import metadata as memory_metadata
-                    from system_settings.agent_world.combat.sync import metadata as combat_metadata
-                    from system_settings.agent_world.fishing.sync import metadata as fishing_metadata
+                    from system_settings.agent_world.analytics.models import ARCHIVE_VERSION
+                    from system_settings.agent_world.alchemy_quality_sync import metadata as alchemy_metadata
                     from system_settings.agent_world.blacksmith_sync import metadata as blacksmith_metadata
+                    from system_settings.agent_world.combat.sync import metadata as combat_metadata
+                    from system_settings.agent_world.cooking_quality_sync import metadata as cooking_metadata
+                    from system_settings.agent_world.farm_quality_sync import metadata as crop_metadata
+                    from system_settings.agent_world.fishing.sync import metadata as fishing_metadata
+                    from system_settings.agent_world.food_sync import metadata as food_metadata
+                    from system_settings.agent_world.lottery_sync import metadata as lottery_metadata
+                    from system_settings.agent_world.market_strategy_sync import metadata as market_strategy_metadata
+                    from system_settings.agent_world.memory.sync import metadata as memory_metadata
+                    from system_settings.agent_world.tournament_sync import metadata as tournament_metadata
+                    from learning.sync import metadata as learning_metadata
+                    from memos.sprout_sync import metadata as sprout_metadata
                     from novel.sync import metadata as novel_metadata
                     from quant.sync import metadata as quant_metadata
                     self.apply_snapshot_data(merged_data, remote_meta={
                         **cooking_metadata(merged_data),
                         **memory_metadata(merged_data),
                         **combat_metadata(merged_data),
+                        **food_metadata(merged_data),
                         **fishing_metadata(merged_data),
                         **blacksmith_metadata(merged_data),
+                        **alchemy_metadata(merged_data),
+                        **lottery_metadata(merged_data),
+                        **tournament_metadata(merged_data),
+                        **crop_metadata(merged_data),
+                        **market_strategy_metadata(merged_data),
+                        **learning_metadata(merged_data),
                         **novel_metadata(merged_data),
                         **quant_metadata(merged_data),
+                        **sprout_metadata(merged_data),
+                        'resident_analytics_version': ARCHIVE_VERSION,
                         **(travel_sync.metadata(merged_revisions) if travel_sync.enabled() or
                            (remote.get('meta') or {}).get(travel_sync.META_KEY) else {}),
                     }, full_overwrite=True, integrity='repair' if relax_integrity else 'strict')
@@ -1196,7 +1313,11 @@ class SyncManager:
                 summary['integrity_warnings'] = list(dict.fromkeys(
                     list(summary.get('integrity_warnings') or []) + list(getattr(self, '_integrity_warnings', []))
                 ))
-            merged_data = self.build_snapshot_data(compact_travel=True, relax_integrity=relax_integrity)
+            merged_data = self.build_snapshot_data(
+                compact_travel=True,
+                relax_integrity=relax_integrity,
+                allow_exploration_review_mismatch=relax_integrity,
+            )
             merged_revisions = self._build_revision_manifest(merged_data)
             previous_media = remote.get('media') if not remote.get('legacy') else None
         else:
@@ -1205,7 +1326,11 @@ class SyncManager:
             }
             previous_media = None
             self.reconcile_missing_book_media(drop_missing_assets=True)
-            merged_data = self.build_snapshot_data(compact_travel=True)
+            merged_data = self.build_snapshot_data(
+                compact_travel=True,
+                relax_integrity=relax_integrity,
+                allow_exploration_review_mismatch=relax_integrity,
+            )
             merged_revisions = self._build_revision_manifest(merged_data)
         report('正在发布新的 v2 合并快照。', 75)
         if not remote:
@@ -1213,8 +1338,12 @@ class SyncManager:
         snapshot = self.publish_v2_snapshot(
             source=source, runner_id=runner_id, base_snapshot_id=(remote or {}).get('meta', {}).get('snapshot_id', ''),
             previous_media=previous_media, data_list=merged_data, revisions=merged_revisions,
-            report=report,
+            report=report, relax_integrity=relax_integrity,
         )
+        if relax_integrity:
+            summary['integrity_warnings'] = list(dict.fromkeys(
+                list(summary.get('integrity_warnings') or []) + list(getattr(self, '_integrity_warnings', []))
+            ))
         return snapshot, summary
 
 
@@ -1271,7 +1400,7 @@ class SyncManager:
                 require_confirmation=manual_upload and not force_overwrite,
             )
         if base_snapshot_id:
-            head = self._read_aligned_head(base_snapshot_id)
+            head = self._read_aligned_head(base_snapshot_id, relax_integrity=True)
             if head is not None:
                 if self._local_matches_head(head):
                     report('数据与媒体均未变化，已跳过全量合并与上传。', 100)
@@ -1365,6 +1494,7 @@ class SyncManager:
                 if schema_guard(exc):
                     raise
                 self._integrity_warnings.append(f'探索回顾：{exc}')
+            report('正在计算本机修订清单…', 55)
             local_revisions = self._build_revision_manifest(local_data)
             remote_revisions = (remote or {}).get('revisions') or {}
             summary = self._revision_change_summary(remote_revisions, local_revisions)
@@ -1392,7 +1522,11 @@ class SyncManager:
                 data_list=local_data,
                 revisions=local_revisions,
                 report=report,
+                relax_integrity=True,
             )
+            summary['integrity_warnings'] = list(dict.fromkeys(
+                list(summary.get('integrity_warnings') or []) + list(getattr(self, '_integrity_warnings', []))
+            ))
         return snapshot, summary, safety_backup
 
 

@@ -1091,6 +1091,153 @@ class SyncManagerTests(TestCase):
                 manager.sync_v2(manual_upload=True, force_overwrite=True)
             self.assertEqual(client.files[manager.remote.v2_current_file], pointer_before)
 
+    def test_auto_sync_fast_path_and_merge_not_blocked_by_agent_world_integrity_errors(self):
+        client = MemoryStorageClient()
+        manager = SyncManager(client, '/backup')
+        memo = Memo.objects.create(memo_id='agent-world-nonblocking', content='initial', user_id='owner')
+        initial, _, _ = manager.sync_v2(manual_upload=True)
+        base_id = initial['meta']['snapshot_id']
+
+        integrity_patches = [
+            patch('system_settings.agent_world.combat.sync.validate_source', side_effect=SyncError('模拟战斗完整性异常')),
+            patch('system_settings.agent_world.tournament_sync.validate_source', side_effect=SyncError('模拟武道大会异常')),
+            patch('system_settings.agent_world.fishing.sync.validate_source', side_effect=SyncError('模拟钓鱼异常')),
+            patch('system_settings.agent_world.blacksmith_sync.validate_source', side_effect=SyncError('模拟铁匠异常')),
+            patch('system_settings.agent_world.lottery_sync.validate_source', side_effect=SyncError('模拟抽奖异常')),
+            patch('system_settings.agent_world.market_strategy_sync.validate_source', side_effect=SyncError('模拟策略异常')),
+            patch('system_settings.agent_world.food_sync.validate_source', side_effect=SyncError('模拟美食异常')),
+        ]
+        memo.content = 'fast-path-change'
+        memo.save()
+        with integrity_patches[0], integrity_patches[1], integrity_patches[2], integrity_patches[3], integrity_patches[4], integrity_patches[5], integrity_patches[6]:
+            fast_snap, fast_summary, _ = manager.sync_v2(source='scheduler', base_snapshot_id=base_id)
+        self.assertNotEqual(fast_snap['meta']['snapshot_id'], base_id)
+        self.assertTrue(any('模拟战斗完整性异常' in item for item in fast_summary.get('integrity_warnings', [])))
+
+        memo.content = 'merge-path-change'
+        memo.save()
+        with (
+            patch('system_settings.agent_world.combat.sync.validate_source', side_effect=SyncError('模拟战斗完整性异常')),
+            patch('system_settings.agent_world.tournament_sync.validate_source', side_effect=SyncError('模拟武道大会异常')),
+            patch('system_settings.agent_world.fishing.sync.validate_source', side_effect=SyncError('模拟钓鱼异常')),
+            patch('system_settings.agent_world.blacksmith_sync.validate_source', side_effect=SyncError('模拟铁匠异常')),
+            patch('system_settings.agent_world.lottery_sync.validate_source', side_effect=SyncError('模拟抽奖异常')),
+            patch('system_settings.agent_world.market_strategy_sync.validate_source', side_effect=SyncError('模拟策略异常')),
+            patch('system_settings.agent_world.food_sync.validate_source', side_effect=SyncError('模拟美食异常')),
+        ):
+            merge_snap, merge_summary, _ = manager.sync_v2(source='scheduler')
+        self.assertNotEqual(merge_snap['meta']['snapshot_id'], fast_snap['meta']['snapshot_id'])
+        self.assertTrue(any('模拟战斗完整性异常' in item for item in merge_summary.get('integrity_warnings', [])))
+
+        memo.content = 'future-schema-check'
+        memo.save()
+        with patch('system_settings.agent_world.combat.sync.validate_source', side_effect=SyncError('战斗快照版本过新，请升级所有设备')):
+            with self.assertRaisesRegex(SyncError, '战斗快照版本过新'):
+                manager.sync_v2(source='scheduler', base_snapshot_id=merge_snap['meta']['snapshot_id'])
+            with self.assertRaisesRegex(SyncError, '战斗快照版本过新'):
+                manager.sync_v2(source='scheduler')
+
+    def test_force_overwrite_ignores_older_travel_catalog_hash_mismatch(self):
+        client = MemoryStorageClient()
+        manager = SyncManager(client, '/backup')
+        Memo.objects.create(memo_id='travel-overwrite', content='local', user_id='owner')
+        snapshot, _, _ = manager.sync_v2(manual_upload=True)
+        meta_path = manager.remote.snapshot_path(snapshot['meta']['snapshot_id'], 'snapshot_meta.json')
+
+        older_travel = {**snapshot['meta'], 'travel_catalog': {'schema': 1, 'sha256': 'older-hash', 'deleted_ids': []}}
+        client.files[meta_path] = json.dumps(older_travel).encode('utf-8')
+        replaced, summary, _ = manager.sync_v2(manual_upload=True, force_overwrite=True)
+        self.assertTrue(summary['force_overwrite'])
+
+        future_meta_path = manager.remote.snapshot_path(replaced['meta']['snapshot_id'], 'snapshot_meta.json')
+        future_travel = {**replaced['meta'], 'travel_catalog': {'schema': 2, 'sha256': 'future-hash', 'deleted_ids': []}}
+        client.files[future_meta_path] = json.dumps(future_travel).encode('utf-8')
+        with self.assertRaises(NonRetryableSyncError):
+            manager.sync_v2(manual_upload=True, force_overwrite=True)
+
+    def test_serialize_queryset_matches_django_json_serializer_with_sync_encoder(self):
+        from datetime import datetime, timezone as dt_timezone
+        from decimal import Decimal
+        from system_settings.models import AIModel, AIProvider
+        from utils.sync_datetime import SyncJSONEncoder, serialize_queryset
+
+        group = Group.objects.create(name='sync-serialize-group')
+        user = User.objects.create_user(username='sync_ser_user', password='pw', is_active=True)
+        user.groups.add(group)
+        provider = AIProvider.objects.create(name='ser-prov', type='OpenAi', base_url='https://example.invalid')
+        model = AIModel.objects.create(name='ser-model', type='chat', provider=provider)
+        agent = Agent.objects.create(
+            name='ser-agent',
+            model=model,
+            money=Decimal('1234.50'),
+            post_collection_ids=['col1', 'col2'],
+        )
+        Memo.objects.create(
+            memo_id='ser-memo-0',
+            content='whole second',
+            user_id='owner',
+            created_at=datetime(2026, 12, 3, 10, 0, 0, 0, tzinfo=dt_timezone.utc),
+        )
+        Memo.objects.create(
+            memo_id='ser-memo-ms',
+            content='with millis',
+            user_id='owner',
+            created_at=datetime(2026, 12, 3, 10, 0, 0, 123000, tzinfo=dt_timezone.utc),
+        )
+        SystemSetting.objects.create(
+            key='ser_test_setting',
+            value={'nested': [1, True, None, '中文'], 'flag': False},
+        )
+
+        for queryset in (
+            Group.objects.order_by('pk'),
+            User.objects.order_by('pk'),
+            AIProvider.objects.order_by('pk'),
+            AIModel.objects.order_by('pk'),
+            Agent.objects.filter(pk=agent.pk),
+            Memo.objects.order_by('pk'),
+            SystemSetting.objects.order_by('pk'),
+        ):
+            with self.subTest(model=queryset.model._meta.label_lower):
+                expected = json.loads(serializers.serialize('json', queryset, cls=SyncJSONEncoder))
+                actual = serialize_queryset(queryset)
+                self.assertEqual(actual, expected)
+
+    def test_publish_v2_snapshot_computes_exact_snapshot_bytes_without_re_serializing_payloads(self):
+        client = MemoryStorageClient()
+        manager = SyncManager(client, '/backup')
+        Memo.objects.create(memo_id='exact-size-memo', content='大小校验内容', user_id='owner')
+        data_list = manager.build_snapshot_data(compact_travel=True)
+        revisions = manager._build_revision_manifest(data_list)
+
+        called_payload_types = []
+        original_size_fn = SyncManager._json_payload_size
+
+        def spy_size(payload):
+            called_payload_types.append(
+                'meta' if isinstance(payload, dict) and 'snapshot_id' in payload else type(payload).__name__
+            )
+            return original_size_fn(payload)
+
+        with patch.object(SyncManager, '_json_payload_size', side_effect=spy_size):
+            snapshot = manager.publish_v2_snapshot(
+                source='manual',
+                data_list=data_list,
+                revisions=revisions,
+            )
+
+        sid = snapshot['meta']['snapshot_id']
+        expected_total = (
+            snapshot['meta']['media_bytes']
+            + len(client.files[manager.remote.snapshot_path(sid, 'data_index.json')])
+            + len(client.files[manager.remote.snapshot_path(sid, 'revisions.json')])
+            + len(client.files[manager.remote.snapshot_path(sid, 'media_manifest.json')])
+            + len(client.files[manager.remote.snapshot_path(sid, 'snapshot_meta.json')])
+        )
+        self.assertEqual(snapshot['meta']['snapshot_bytes'], expected_total)
+        self.assertTrue(called_payload_types)
+        self.assertTrue(all(kind == 'meta' for kind in called_payload_types), called_payload_types)
+
     def test_stale_cleanup_deletes_book_before_protected_asset(self):
         manager = SyncManager(FakeWebDavClient(), '/o-doc-sync/')
         cleanup_models = manager.restorer._models_for_stale_cleanup()
@@ -2624,6 +2771,66 @@ class SystemConfigViewSetTests(TestCase):
         self.assertEqual(call_order, [('sync-v2', '')])
         self.assertTrue(any('v2 合并完成' in event['msg'] for event in events))
 
+    def test_sync_to_webdav_streams_live_progress_and_heartbeat_and_sets_no_buffering_headers(self):
+        import time
+
+        request = self.factory.post('/api/settings/config/sync_to_webdav/', {'forceOverwrite': True}, format='json')
+        force_authenticate(request, user=self.user)
+        view = SystemConfigViewSet.as_view({'post': 'sync_to_webdav'})
+
+        class FakeManager:
+            def sync_v2(self, **kwargs):
+                on_progress = kwargs['on_progress']
+                on_progress('正在打包快照', 42)
+                on_progress('正在上传快照文件', 88)
+                return (
+                    {'meta': {'snapshot_id': 'snap-live', 'base_snapshot_id': ''}},
+                    {'force_overwrite': True, 'created': 1, 'updated': 0, 'deleted': 0},
+                    '/tmp/safety.zip',
+                )
+
+        with patch.object(SystemConfigViewSet, '_get_sync_manager', return_value=FakeManager()):
+            response = view(request)
+
+        self.assertEqual(response['Cache-Control'], 'no-cache')
+        self.assertEqual(response['X-Accel-Buffering'], 'no')
+        _, events = self._read_sync_events(response)
+        progress_events = [event for event in events if event['step'] == 'progress']
+        self.assertEqual([event['progress'] for event in progress_events], [42, 88])
+        self.assertEqual([event['msg'] for event in progress_events], ['正在打包快照', '正在上传快照文件'])
+        steps = [event['step'] for event in events]
+        self.assertLess(steps.index('progress'), steps.index('summary'))
+        self.assertLess(steps.index('summary'), steps.index('done'))
+
+        def slow_work(on_progress):
+            time.sleep(0.06)
+            on_progress('阶段一', 30)
+            time.sleep(0.06)
+            return 'ok'
+
+        streamed = []
+
+        def run_gen():
+            return (yield from SystemConfigViewSet._stream_with_progress(
+                slow_work,
+                runner_id='manual:test:lease:1',
+                emit_event=lambda step, msg, record=False, **extra: {'step': step, 'msg': msg, **extra},
+                heartbeat_seconds=0.02,
+                async_mode=True,
+            ))
+
+        with patch('system_settings.views.append_sync_message'):
+            gen = run_gen()
+            try:
+                while True:
+                    streamed.append(next(gen))
+            except StopIteration as stop:
+                final_val = stop.value
+
+        self.assertEqual(final_val, 'ok')
+        self.assertTrue(any(item['step'] == 'heartbeat' for item in streamed))
+        self.assertTrue(any(item['step'] == 'progress' and item['progress'] == 30 and item['msg'] == '阶段一' for item in streamed))
+
     def test_sync_to_webdav_rejects_when_another_sync_is_running(self):
         request = self.factory.post('/api/settings/config/sync_to_webdav/')
         force_authenticate(request, user=self.user)
@@ -2814,3 +3021,43 @@ class WebDavSchedulerTests(TestCase):
         self.assertTrue(transient_state['auto_sync_next_retry_at'])
         self.assertFalse(transient_state.get('auto_sync_pause_notice_sent'))
         self.assertEqual(Notification.objects.count(), 0)
+
+    def test_scheduler_reclaims_orphaned_same_device_lock_but_rejects_other_device(self):
+        with tempfile.TemporaryDirectory(prefix='odoc-scheduler-lock-') as media_root:
+            with self.settings(MEDIA_ROOT=media_root):
+                client = MemoryStorageClient()
+                manager = SyncManager(client, '/backup')
+                lock_dir = f'{manager.remote.v2_dir}/.sync-lock'
+                client.ensure_directory(lock_dir)
+                manager.remote.write_json({
+                    'runner_id': 'scheduler:crashed:1:lease:dead',
+                    'device_id': get_device_id(),
+                    'started_at': timezone.now().isoformat(),
+                }, f'{lock_dir}/lock.json')
+
+                scheduler = WebDavAutoSyncScheduler()
+                scheduler._boot_at = timezone.now() - timedelta(hours=1)
+                with patch.object(scheduler, '_build_sync_manager', return_value=manager):
+                    scheduler._run_sync({'interval': 30}, {})
+
+                recovered = get_runtime_state()
+                self.assertEqual(recovered['status'], 'success', recovered.get('last_error'))
+                self.assertNotIn(lock_dir, client.directories)
+
+                client.ensure_directory(lock_dir)
+                manager.remote.write_json({
+                    'runner_id': 'scheduler:peer:1:lease:live',
+                    'device_id': 'other-device',
+                    'started_at': timezone.now().isoformat(),
+                }, f'{lock_dir}/lock.json')
+                SystemSetting.objects.filter(key='system_webdav_sync_runtime').delete()
+
+                scheduler2 = WebDavAutoSyncScheduler()
+                scheduler2._boot_at = timezone.now() - timedelta(hours=1)
+                with patch.object(scheduler2, '_build_sync_manager', return_value=manager):
+                    scheduler2._run_sync({'interval': 30}, {})
+
+                blocked = get_runtime_state()
+                self.assertEqual(blocked['status'], 'error')
+                self.assertIn('另一台设备正在同步', blocked['last_error'])
+                self.assertIn(lock_dir, client.directories)

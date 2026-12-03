@@ -155,21 +155,33 @@ class SnapshotRestorer:
                 cursor.execute(f'LOCK TABLE {quoted_table} IN SHARE ROW EXCLUSIVE MODE')
 
 
+    def _guard_tx(self, label: str, fn: Callable, *, relax: bool):
+        if not relax:
+            return fn()
+
+        def run():
+            with transaction.atomic():
+                return fn()
+
+        return self.integrity_guard(label, run, relax=True)
+
+
     def apply_snapshot_data(self, data_list, remote_meta=None, *, full_overwrite=False, should_abort=None, integrity='strict'):
         """把快照写回数据库。full_overwrite 用于整库覆盖。integrity=repair 时领域校验改为提示，写完后由调用方整理。"""
-        from system_settings.agent_world.stamina_settings import validate_snapshot as validate_stamina
-        validate_stamina(data_list)
-        from system_settings.agent_world.combat.history_snapshot import normalize_source, compact_source
-        if remote_meta is None or remote_meta.get('combat_schema_version', 0) < 8:
-            data_list = compact_source(normalize_source(data_list))
-        from system_settings.agent_world.combat.sync import validate_source as validate_combat
-        validate_combat(data_list, remote_meta, allow_exploration_review_mismatch=integrity == 'repair')
-        from system_settings.agent_world.food_sync import validate_import as validate_food_import
-        validate_food_import(data_list, remote_meta)
         relax = integrity == 'repair'
 
         def guard(label, fn):
             return self.integrity_guard(label, fn, relax=relax)
+
+        from system_settings.agent_world.stamina_settings import validate_snapshot as validate_stamina
+        guard('体力设置', lambda: validate_stamina(data_list))
+        from system_settings.agent_world.combat.history_snapshot import normalize_source, compact_source
+        if remote_meta is None or remote_meta.get('combat_schema_version', 0) < 8:
+            data_list = compact_source(normalize_source(data_list))
+        from system_settings.agent_world.combat.sync import validate_source as validate_combat
+        guard('战斗', lambda: validate_combat(data_list, remote_meta, allow_exploration_review_mismatch=relax))
+        from system_settings.agent_world.food_sync import validate_import as validate_food_import
+        guard('美食冒险', lambda: validate_food_import(data_list, remote_meta))
 
         expanded = guard('旅行目录', lambda: travel_sync.expand(data_list, remote_meta))
         if expanded is not None:
@@ -196,19 +208,18 @@ class SnapshotRestorer:
         guard('农场', lambda: validate_crops(data_list, remote_meta))
         from system_settings.agent_world.cooking_quality_sync import validate_source as validate_dishes
         cooking_source_hashes = guard('烹饪', lambda: validate_dishes(data_list, remote_meta)) or {}
-        guard('战斗', lambda: validate_combat(data_list, remote_meta))
         from system_settings.agent_world.analytics.archive_sync import validate as validate_resident_days
-        validate_resident_days(data_list, remote_meta)
+        guard('居民统计', lambda: validate_resident_days(data_list, remote_meta))
         from system_settings.agent_world.lottery_sync import validate_source as validate_lottery
-        validate_lottery(data_list, remote_meta)
+        guard('抽奖', lambda: validate_lottery(data_list, remote_meta))
         from system_settings.agent_world.tournament_sync import validate_source as validate_tournaments
-        validate_tournaments(data_list, remote_meta)
+        guard('武道大会', lambda: validate_tournaments(data_list, remote_meta))
         from system_settings.agent_world.fishing.sync import validate_source as validate_fishing
-        validate_fishing(data_list, remote_meta)
+        guard('钓鱼', lambda: validate_fishing(data_list, remote_meta))
         from system_settings.agent_world.alchemy_quality_sync import validate_source as validate_alchemy
         alchemy_source_hashes = guard('炼金', lambda: validate_alchemy(data_list, remote_meta)) or {}
         from system_settings.agent_world.blacksmith_sync import validate_source as validate_blacksmith
-        validate_blacksmith(data_list, remote_meta)
+        guard('铁匠', lambda: validate_blacksmith(data_list, remote_meta))
 
         def check_owner_set(label, meta_key, model_label, message):
             expected = (remote_meta or {}).get(meta_key)
@@ -363,11 +374,11 @@ class SnapshotRestorer:
                         stale.delete()
 
             from system_settings.agent_world.cooking_sync import reconcile_cooking
-            guard('烹饪恢复', lambda: reconcile_cooking(source_hashes=cooking_source_hashes))
+            self._guard_tx('烹饪恢复', lambda: reconcile_cooking(source_hashes=cooking_source_hashes), relax=relax)
             from system_settings.agent_world.alchemy_sync import reconcile_alchemy
-            guard('炼金恢复', lambda: reconcile_alchemy(source_hashes=alchemy_source_hashes))
+            self._guard_tx('炼金恢复', lambda: reconcile_alchemy(source_hashes=alchemy_source_hashes), relax=relax)
             from system_settings.agent_world.blacksmith_sync import reconcile as reconcile_blacksmith
-            reconcile_blacksmith()
+            self._guard_tx('铁匠恢复', reconcile_blacksmith, relax=relax)
             from memos.sprout_sync import reset_execution as reset_sprouts
             reset_sprouts()
             from learning.sync import reset_execution
@@ -377,39 +388,39 @@ class SnapshotRestorer:
             from quant.sync import reset_execution as reset_quant_execution
             reset_quant_execution(upgrade_legacy=(remote_meta or {}).get('quant_schema_version', 0) < 2)
             from system_settings.agent_world.market_sync import reconcile_market
-            guard('市场', reconcile_market)
+            self._guard_tx('市场', reconcile_market, relax=relax)
             from system_settings.agent_world.combat.sync import revoke as revoke_combat
             revoke_combat()
             from system_settings.agent_world.investment_sync import reconcile_investments
-            guard('投资', reconcile_investments)
+            self._guard_tx('投资', reconcile_investments, relax=relax)
             from system_settings.agent_world.farm_sync import reconcile_farms
-            guard('农场恢复', reconcile_farms)
+            self._guard_tx('农场恢复', reconcile_farms, relax=relax)
             from system_settings.agent_world.farm_quality_sync import normalize_legacy_inventory
             normalize_legacy_inventory()
             from system_settings.agent_world.cooking_quality_sync import normalize_legacy_inventory as normalize_dishes
             normalize_dishes()
             from system_settings.agent_world.cooking_sync import checkpoint_all as checkpoint_cooking
-            checkpoint_cooking()
+            self._guard_tx('烹饪检查点', checkpoint_cooking, relax=relax)
             from system_settings.agent_world.alchemy_sync import checkpoint_all as checkpoint_alchemy
-            checkpoint_alchemy()
+            self._guard_tx('炼金检查点', checkpoint_alchemy, relax=relax)
             from system_settings.agent_world.blacksmith_sync import checkpoint_all as checkpoint_blacksmith
-            checkpoint_blacksmith()
+            self._guard_tx('铁匠检查点', checkpoint_blacksmith, relax=relax)
             from system_settings.agent_world.market_sync import end_restored_sessions, refresh_restored_checkpoints
-            end_restored_sessions()
-            refresh_restored_checkpoints()
+            self._guard_tx('市场会话收尾', end_restored_sessions, relax=relax)
+            self._guard_tx('市场检查点', refresh_restored_checkpoints, relax=relax)
             from system_settings.agent_world.settlement import reconcile_awards
-            guard('结算', reconcile_awards)
+            self._guard_tx('结算', reconcile_awards, relax=relax)
             from system_settings.agent_world.lottery_sync import reconcile as reconcile_lottery
-            reconcile_lottery()
+            self._guard_tx('抽奖恢复', reconcile_lottery, relax=relax)
             from system_settings.agent_world.tournament_sync import reconcile as reconcile_tournaments, revoke as revoke_tournaments
             revoke_tournaments()
-            reconcile_tournaments()
+            self._guard_tx('武道大会恢复', reconcile_tournaments, relax=relax)
             from system_settings.agent_world.fishing.sync import reconcile as reconcile_fishing
-            reconcile_fishing()
+            self._guard_tx('钓鱼恢复', reconcile_fishing, relax=relax)
             from system_settings.agent_world.life_sync import reconcile_life
-            guard('生活恢复', reconcile_life)
+            self._guard_tx('生活恢复', reconcile_life, relax=relax)
             from system_settings.agent_world.social_sync import reconcile_social
-            guard('社交恢复', reconcile_social)
+            self._guard_tx('社交恢复', reconcile_social, relax=relax)
             # Validate the original source first. Adding legacy policy defaults earlier
             # would change LifeConfig's fingerprint and reject valid old snapshots.
             from system_settings.decision.restore import normalize_policy

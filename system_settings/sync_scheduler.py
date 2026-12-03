@@ -534,7 +534,6 @@ class WebDavAutoSyncScheduler:
         return create_sync_manager(config)
 
     def _run_sync(self, config, runtime_state):
-        recover_owned_remote_lock = remote_lock_recovery_runner()
         acquired, _ = mark_sync_started(
             trigger='scheduler',
             runner_id=self.runner_id,
@@ -556,7 +555,8 @@ class WebDavAutoSyncScheduler:
                 on_progress=lambda message, progress=None: append_sync_message(
                     message, runner_id=self.runner_id, progress=progress),
                 should_abort=lambda: should_abort_sync(self.runner_id),
-                recover_owned_remote_lock=recover_owned_remote_lock,
+                # 已通过本机 active.lock 确证独占执行，可安全回收同设备遗留的孤立远端锁；异机锁仍拒绝。
+                recover_owned_remote_lock=True,
             )
             snapshot_meta = snapshot['meta']
             if summary.get('unchanged'):
@@ -566,6 +566,9 @@ class WebDavAutoSyncScheduler:
                     f"v2 合并：新增 {summary['created']}、更新 {summary['updated']}、删除 {summary['deleted']}、冲突 {summary['conflicts']}",
                     f'本机安全快照：{safety_backup}',
                 ]
+            warnings = summary.get('integrity_warnings') or []
+            if warnings:
+                messages.append(f'Agent 世界完整性提示（未阻塞同步）：{len(warnings)} 项')
 
             if not runner_owns_sync(self.runner_id):
                 return

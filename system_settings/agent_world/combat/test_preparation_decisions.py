@@ -356,3 +356,49 @@ class PreparationEquipmentTests(TestCase):
         self.assertTrue(all(row['equipment_snapshot']['template_id'] == self.starter.template_id for row in related))
         self.assertEqual(history('another-owner', {})['items'], [])
 
+    def test_backup_equipment_merges_and_auto_syncs_without_combat_17_error(self):
+        import tempfile
+        from copy import deepcopy
+        from system_settings.tests import MemoryStorageClient
+        from utils.sync_manager import SyncManager
+        from ..cooking_catalog import catalog_for
+        from ..life_config import config_for
+        from .archive import append_checkpoint
+
+        config_for('admin')
+        catalog_for('admin')
+        with tempfile.TemporaryDirectory(prefix='odoc-combat17-sync-') as media_root:
+            with self.settings(MEDIA_ROOT=media_root):
+                manager = SyncManager(MemoryStorageClient(), '/backup')
+                base_snapshot, _, _ = manager.sync_v2(manual_upload=True)
+
+                equip('admin', self.agent, 'backup-merge-remove', {'weapon': None})
+                run = request('admin', self.agent, 'backup-merge-sync', {})
+                self.assertTrue(_record_gear_decision(run, self.starter, 'keep', 'decision_model'))
+                append_checkpoint(self.profile)
+
+                local_data = manager.build_snapshot_data()
+                local_revisions = manager._build_revision_manifest(local_data)
+                remote = deepcopy(base_snapshot)
+
+                merged_strict, _, _ = manager.merge_v2_data(
+                    deepcopy(base_snapshot), deepcopy(local_data), dict(local_revisions), deepcopy(remote),
+                    relax_integrity=False,
+                )
+                merged_relaxed, _, summary_relaxed = manager.merge_v2_data(
+                    deepcopy(base_snapshot), deepcopy(local_data), dict(local_revisions), deepcopy(remote),
+                    relax_integrity=True,
+                )
+                self.assertEqual(summary_relaxed.get('integrity_warnings'), [])
+                for dataset in (merged_strict, merged_relaxed):
+                    gear = next(
+                        row for row in dataset
+                        if row['model'] == 'system_settings.equipmentinstance' and row['pk'] == self.starter.pk
+                    )
+                    self.assertTrue(gear['fields']['retained_for_adventure'])
+
+                synced, sync_summary, _ = manager.sync_v2(source='scheduler')
+                self.assertEqual(sync_summary.get('integrity_warnings'), [])
+                self.assertGreaterEqual(synced['meta']['combat_schema_version'], 17)
+                self.assertTrue(EquipmentInstance.objects.get(pk=self.starter.pk).retained_for_adventure)
+

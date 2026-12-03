@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import queue
 import secrets
 import tempfile
 import threading
@@ -9,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import requests
-from django.db import transaction
+from django.db import close_old_connections, connection, transaction
 from django.http import FileResponse, StreamingHttpResponse
 from django.utils import timezone
 from rest_framework import viewsets
@@ -154,6 +155,64 @@ class SystemConfigViewSet(viewsets.ViewSet):
                 "step": "error",
                 "msg": "同步进度里有无法写入的内容，请查看运行日志。",
             }, ensure_ascii=False) + "\n"
+
+    @staticmethod
+    def _stream_with_progress(work, *, runner_id, emit_event, heartbeat_seconds=15.0, async_mode=None):
+        """在后台线程执行同步工作并实时推送 progress 与心跳事件，避免流式响应卡在 0%。"""
+        if async_mode is None:
+            async_mode = not connection.in_atomic_block
+
+        events = queue.Queue()
+
+        def on_progress(message, progress=None):
+            append_sync_message(message, runner_id=runner_id, progress=progress)
+            events.put(('progress', message, progress))
+
+        if not async_mode:
+            error = None
+            result = None
+            try:
+                result = work(on_progress)
+            except BaseException as exc:
+                error = exc
+            while True:
+                try:
+                    _, message, progress = events.get_nowait()
+                except queue.Empty:
+                    break
+                extra = {'progress': progress} if progress is not None else {}
+                yield emit_event('progress', message, record=False, **extra)
+            if error is not None:
+                raise error
+            return result
+
+        def run_worker():
+            try:
+                events.put(('result', work(on_progress)))
+            except BaseException as exc:
+                events.put(('error', exc))
+            finally:
+                close_old_connections()
+
+        worker = threading.Thread(target=run_worker, name=f'webdav-stream-{runner_id[:16]}', daemon=True)
+        worker.start()
+        while True:
+            try:
+                item = events.get(timeout=heartbeat_seconds)
+            except queue.Empty:
+                yield emit_event('heartbeat', '', record=False)
+                continue
+            kind = item[0]
+            if kind == 'progress':
+                _, message, progress = item
+                extra = {'progress': progress} if progress is not None else {}
+                yield emit_event('progress', message, record=False, **extra)
+            elif kind == 'error':
+                worker.join(timeout=5)
+                raise item[1]
+            elif kind == 'result':
+                worker.join(timeout=5)
+                return item[1]
 
     @staticmethod
     def _status_payload(runtime_state):
@@ -693,7 +752,6 @@ class SystemConfigViewSet(viewsets.ViewSet):
             runner_id = generate_runner_id('manual')
             acquired = False
             try:
-                recover_owned_remote_lock = remote_lock_recovery_runner()
                 acquired, runtime_state = mark_sync_started(
                     trigger='manual',
                     runner_id=runner_id,
@@ -703,30 +761,44 @@ class SystemConfigViewSet(viewsets.ViewSet):
                     yield self._sync_event("error", "已有同步任务正在运行，请等待当前任务完成后再操作。", record=False)
                     return
 
-                yield self._sync_event('init', '正在逐条对比本机与云端…' if compare else '正在检查当前远端目录是否已有备份…')
+                recover_owned_remote_lock = True
+
                 if compare:
-                    snapshot, summary, safety_backup = manager.sync_v2(
-                        source='manual', runner_id=runner_id,
-                        base_snapshot_id=runtime_state.get('last_synced_snapshot_id', ''),
-                        on_progress=lambda message, progress=None: append_sync_message(
-                            message, runner_id=runner_id, progress=progress),
-                        should_abort=lambda: should_abort_sync(runner_id),
-                        recover_owned_remote_lock=recover_owned_remote_lock,
-                        review_conflicts=True,
-                        resolutions=resolutions,
-                        resolution_default=resolution_default,
-                        choices_confirmed=choices_confirmed,
+                    init_msg = '正在逐条对比本机与云端…'
+                elif force_overwrite:
+                    init_msg = '已确认覆盖，正在准备上传到远端并创建本机安全快照…'
+                else:
+                    init_msg = '正在检查当前远端目录是否已有备份…'
+                yield self._sync_event('init', init_msg)
+                if compare:
+                    snapshot, summary, safety_backup = yield from self._stream_with_progress(
+                        lambda on_progress: manager.sync_v2(
+                            source='manual', runner_id=runner_id,
+                            base_snapshot_id=runtime_state.get('last_synced_snapshot_id', ''),
+                            on_progress=on_progress,
+                            should_abort=lambda: should_abort_sync(runner_id),
+                            recover_owned_remote_lock=recover_owned_remote_lock,
+                            review_conflicts=True,
+                            resolutions=resolutions,
+                            resolution_default=resolution_default,
+                            choices_confirmed=choices_confirmed,
+                        ),
+                        runner_id=runner_id,
+                        emit_event=self._sync_event,
                     )
                 else:
-                    snapshot, summary, safety_backup = manager.sync_v2(
-                        source='manual', runner_id=runner_id,
-                        base_snapshot_id=runtime_state.get('last_synced_snapshot_id', ''),
-                        on_progress=lambda message, progress=None: append_sync_message(
-                            message, runner_id=runner_id, progress=progress),
-                        should_abort=lambda: should_abort_sync(runner_id),
-                        recover_owned_remote_lock=recover_owned_remote_lock,
-                        force_overwrite=force_overwrite,
-                        manual_upload=True,
+                    snapshot, summary, safety_backup = yield from self._stream_with_progress(
+                        lambda on_progress: manager.sync_v2(
+                            source='manual', runner_id=runner_id,
+                            base_snapshot_id=runtime_state.get('last_synced_snapshot_id', ''),
+                            on_progress=on_progress,
+                            should_abort=lambda: should_abort_sync(runner_id),
+                            recover_owned_remote_lock=recover_owned_remote_lock,
+                            force_overwrite=force_overwrite,
+                            manual_upload=True,
+                        ),
+                        runner_id=runner_id,
+                        emit_event=self._sync_event,
                     )
                 snapshot_meta = snapshot['meta']
                 yield self._sync_event('summary', format_sync_result(summary, safety_backup))
@@ -781,7 +853,10 @@ class SystemConfigViewSet(viewsets.ViewSet):
                 if acquired:
                     release_execution(runner_id)
 
-        return StreamingHttpResponse(stream_generator(), content_type='application/x-ndjson')
+        response = StreamingHttpResponse(stream_generator(), content_type='application/x-ndjson')
+        response['Cache-Control'] = 'no-cache'
+        response['X-Accel-Buffering'] = 'no'
+        return response
 
     @action(detail=False, methods=['post'])
     def sync_from_webdav(self, request):
@@ -802,7 +877,6 @@ class SystemConfigViewSet(viewsets.ViewSet):
             runner_id = generate_runner_id('manual')
             acquired = False
             try:
-                recover_owned_remote_lock = remote_lock_recovery_runner()
                 acquired, runtime_state = mark_sync_started(
                     trigger='manual-pull',
                     runner_id=runner_id,
@@ -812,34 +886,47 @@ class SystemConfigViewSet(viewsets.ViewSet):
                     yield self._sync_event("error", "已有同步任务正在运行，请等待当前任务完成后再操作。", record=False)
                     return
 
+                recover_owned_remote_lock = True
+
                 # 下载读取远端时不因农场、生活或记忆完整性中断；更高的快照版本仍拒绝。
                 manager.relax_integrity = True
                 if force_overwrite:
                     yield self._sync_event('init', '正在用云端快照覆盖本机…')
-                    snapshot, summary, safety_backup = manager.force_download_v2(
+                    snapshot, summary, safety_backup = yield from self._stream_with_progress(
+                        lambda on_progress: manager.force_download_v2(
+                            runner_id=runner_id,
+                            on_progress=on_progress,
+                            should_abort=lambda: should_abort_sync(runner_id),
+                            recover_owned_remote_lock=recover_owned_remote_lock,
+                        ),
                         runner_id=runner_id,
-                        on_progress=lambda message, progress=None: append_sync_message(
-                            message, runner_id=runner_id, progress=progress),
-                        should_abort=lambda: should_abort_sync(runner_id),
-                        recover_owned_remote_lock=recover_owned_remote_lock,
+                        emit_event=self._sync_event,
                     )
                     remote = snapshot
                 else:
-                    remote = manager.get_v2_current()
-                    if not remote:
-                        raise SyncError('远端尚未升级为安全同步 v2；请先在拥有最新数据的设备执行一次上传同步。')
                     yield self._sync_event('init', '正在逐条对比本机与云端…' if compare else '正在比对修订清单与媒体哈希…')
-                    snapshot, summary, safety_backup = manager.sync_v2(
-                        source='manual-pull', runner_id=runner_id,
-                        base_snapshot_id=runtime_state.get('last_synced_snapshot_id', ''),
-                        on_progress=lambda message, progress=None: append_sync_message(
-                            message, runner_id=runner_id, progress=progress),
-                        should_abort=lambda: should_abort_sync(runner_id),
-                        recover_owned_remote_lock=recover_owned_remote_lock,
-                        review_conflicts=compare,
-                        resolutions=resolutions,
-                        resolution_default=resolution_default,
-                        choices_confirmed=choices_confirmed,
+
+                    def pull_work(on_progress):
+                        remote_head = manager.get_v2_current()
+                        if not remote_head:
+                            raise SyncError('远端尚未升级为安全同步 v2；请先在拥有最新数据的设备执行一次上传同步。')
+                        res = manager.sync_v2(
+                            source='manual-pull', runner_id=runner_id,
+                            base_snapshot_id=runtime_state.get('last_synced_snapshot_id', ''),
+                            on_progress=on_progress,
+                            should_abort=lambda: should_abort_sync(runner_id),
+                            recover_owned_remote_lock=recover_owned_remote_lock,
+                            review_conflicts=compare,
+                            resolutions=resolutions,
+                            resolution_default=resolution_default,
+                            choices_confirmed=choices_confirmed,
+                        )
+                        return remote_head, res
+
+                    remote, (snapshot, summary, safety_backup) = yield from self._stream_with_progress(
+                        pull_work,
+                        runner_id=runner_id,
+                        emit_event=self._sync_event,
                     )
                 yield self._sync_event('summary', format_sync_result(summary, safety_backup))
                 update_runtime_state(
@@ -889,4 +976,7 @@ class SystemConfigViewSet(viewsets.ViewSet):
                 if acquired:
                     release_execution(runner_id)
 
-        return StreamingHttpResponse(stream_generator(), content_type='application/x-ndjson')
+        response = StreamingHttpResponse(stream_generator(), content_type='application/x-ndjson')
+        response['Cache-Control'] = 'no-cache'
+        response['X-Accel-Buffering'] = 'no'
+        return response

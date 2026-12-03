@@ -250,6 +250,7 @@ export const useSyncOperations = ({
       const handleLine = (line: string) => {
         if (!line.trim()) return;
         const data = JSON.parse(line);
+        if (data.step === "heartbeat") return;
         if (typeof data.code === "number" && data.code !== 200)
           throw new Error(data.msg || "同步失败");
         if (data.msg)
