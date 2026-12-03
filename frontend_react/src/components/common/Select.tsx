@@ -1,7 +1,7 @@
 import {useEffect, useId, useLayoutEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {Check, ChevronDown} from 'lucide-react';
-import type {CSSProperties, ReactNode} from 'react';
+import type {CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode} from 'react';
 
 export interface SelectOption<T extends string> {
     value: T;
@@ -46,6 +46,7 @@ export function Select<T extends string>({
     const [open, setOpen] = useState(false);
     const [portalStyle, setPortalStyle] = useState<CSSProperties>({});
     const rootRef = useRef<HTMLDivElement>(null);
+    const triggerRef = useRef<HTMLButtonElement>(null);
     const menuRef = useRef<HTMLDivElement>(null);
     const listboxId = useId();
     const selected = options.find(option => option.value === value);
@@ -61,8 +62,10 @@ export function Select<T extends string>({
 
         const closeOnEscape = (event: KeyboardEvent) => {
             if (event.key === 'Escape' || event.key === 'Esc') {
+                event.preventDefault();
                 event.stopPropagation();
                 setOpen(false);
+                triggerRef.current?.focus();
             }
         };
 
@@ -105,9 +108,39 @@ export function Select<T extends string>({
         };
     }, [menuPlacement, menuPortal, open, disabled, options.length]);
 
+    useEffect(() => {
+        if (!open || disabled) return;
+        const menu = menuRef.current;
+        const option = menu?.querySelector<HTMLElement>('[aria-selected="true"]')
+            ?? menu?.querySelector<HTMLElement>('[role="option"]');
+        option?.focus();
+    }, [open, disabled]);
+
+    function navigateOptions(event: ReactKeyboardEvent<HTMLDivElement>) {
+        const {key} = event;
+        if (key === 'Tab') {
+            // Resume normal tab order at the trigger, even when the menu is portalled.
+            triggerRef.current?.focus();
+            setOpen(false);
+            return;
+        }
+        if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return;
+        const options = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'));
+        const current = options.findIndex(option => option === document.activeElement);
+        const next = {
+            ArrowDown: Math.min(current + 1, options.length - 1),
+            ArrowUp: Math.max(current - 1, 0),
+            Home: 0,
+            End: options.length - 1,
+        }[key];
+        event.preventDefault();
+        options[next]?.focus();
+    }
+
     return (
         <div ref={rootRef} className="relative">
             <button
+                ref={triggerRef}
                 disabled={disabled}
                 type="button"
                 aria-label={ariaLabel}
@@ -115,6 +148,12 @@ export function Select<T extends string>({
                 aria-expanded={open && !disabled}
                 aria-controls={listboxId}
                 onClick={() => setOpen(prev => !prev)}
+                onKeyDown={event => {
+                    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                        event.preventDefault();
+                        setOpen(true);
+                    }
+                }}
                 className={`flex min-h-10 w-full items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3 py-2 text-left text-sm text-slate-700 shadow-sm transition-all hover:border-slate-300 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 disabled:cursor-not-allowed disabled:opacity-50 ${buttonClassName}`}
             >
                 <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -139,6 +178,7 @@ export function Select<T extends string>({
                     ref={menuRef}
                     id={listboxId}
                     role="listbox"
+                    onKeyDown={navigateOptions}
                     style={menuPortal ? portalStyle : undefined}
                     className={`${menuPortal ? 'fixed z-[200]' : `absolute z-30 min-w-full ${menuPlacement === 'top' ? 'bottom-full !mt-0 mb-2' : 'mt-2'}`} max-h-72 overflow-auto scrollbar-hide rounded-lg border border-slate-200 bg-white p-1.5 shadow-xl shadow-slate-900/10 ring-1 ring-black/5 animate-in fade-in zoom-in-95 duration-150 ${menuClassName}`}
                 >
@@ -155,10 +195,12 @@ export function Select<T extends string>({
                                 key={option.value}
                                 type="button"
                                 role="option"
+                                tabIndex={-1}
                                 aria-selected={active}
                                 onClick={() => {
                                     onChange(option.value);
                                     setOpen(false);
+                                    triggerRef.current?.focus();
                                 }}
                                 className={`flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left text-sm transition-colors ${active ? accentClassName : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'}`}
                             >

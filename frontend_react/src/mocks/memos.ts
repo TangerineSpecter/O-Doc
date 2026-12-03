@@ -1,4 +1,5 @@
 import {resolveMemoImport} from './memoImport';
+import {resolveMemoInsightRoute} from './memoInsights';
 import {createRequestKey} from '../utils/requestKey';
 import type {CreateMemoParams, MemoItem} from '../types/api/memo';
 import type {SproutOptions, SproutRecord} from '../types/api/sprout';
@@ -71,6 +72,9 @@ export async function resolveMemoRoute(request: Request, empty: boolean) {
     const path = url.pathname;
     if (!path.startsWith('/api/memo/')) return undefined;
     const route = path.slice('/api/memo/'.length);
+    if (route === 'insights' || route.startsWith('insights/')) {
+        return resolveMemoInsightRoute(request, route, empty ? [] : items);
+    }
     if (request.method === 'POST' && (route === 'import/preview' || route === 'import')) {
         return resolveMemoImport(request, route === 'import/preview', empty, items);
     }

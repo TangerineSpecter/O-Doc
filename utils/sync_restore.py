@@ -204,6 +204,8 @@ class SnapshotRestorer:
         validate_quant(data_list, remote_meta)
         from memos.sprout_sync import validate as validate_sprouts
         guard('闪念发芽', lambda: validate_sprouts(data_list, remote_meta))
+        from memos.insight_sync import validate as validate_insights
+        validate_insights(data_list)
         from system_settings.agent_world.farm_quality_sync import validate_source as validate_crops
         guard('农场', lambda: validate_crops(data_list, remote_meta))
         from system_settings.agent_world.cooking_quality_sync import validate_source as validate_dishes
@@ -381,6 +383,8 @@ class SnapshotRestorer:
             self._guard_tx('铁匠恢复', reconcile_blacksmith, relax=relax)
             from memos.sprout_sync import reset_execution as reset_sprouts
             reset_sprouts()
+            from memos.insight_worker import reset_execution as reset_insights
+            reset_insights()
             from learning.sync import reset_execution
             reset_execution()
             from novel.sync import reset_execution as reset_novel_execution

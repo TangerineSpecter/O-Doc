@@ -33,6 +33,7 @@ class Capture:
         self.detail = None
         if context is not None:
             context = dict(context)
+            capture_content = context.pop('capture_content', True)
             if not context.get('owner_key') and context.get('agent_key'):
                 from system_settings.agent_world.life_models import LifeProfile
                 context['owner_key'] = LifeProfile.objects.filter(pk=context['agent_key']).values_list('owner_id', flat=True).first() or ''
@@ -41,24 +42,25 @@ class Capture:
                 provider_key=str(config.get('provider_id') or ''), provider_name=config.get('provider_name', ''),
                 device_id=get_device_id(), attempt=attempt,
             )
-            self.detail = {
-                'version': 1,
-                'id': self.row.pk,
-                'started_at': self.row.started_at.isoformat(),
-                'ended_at': None,
-                'agent_name': self.row.agent_name,
-                'task_name': self.row.task_name,
-                'purpose': self.row.purpose,
-                'phase': self.row.phase,
-                'provider_name': self.row.provider_name,
-                'model_name': self.row.model_name,
-                'attempt': self.row.attempt,
-                'status': 'running',
-                'request': None,
-                'response': None,
-                'error_type': None,
-            }
-            self._write_detail()
+            if capture_content:
+                self.detail = {
+                    'version': 1,
+                    'id': self.row.pk,
+                    'started_at': self.row.started_at.isoformat(),
+                    'ended_at': None,
+                    'agent_name': self.row.agent_name,
+                    'task_name': self.row.task_name,
+                    'purpose': self.row.purpose,
+                    'phase': self.row.phase,
+                    'provider_name': self.row.provider_name,
+                    'model_name': self.row.model_name,
+                    'attempt': self.row.attempt,
+                    'status': 'running',
+                    'request': None,
+                    'response': None,
+                    'error_type': None,
+                }
+                self._write_detail()
 
             with _active_lock:
                 _active.add(self.row.pk)

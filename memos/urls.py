@@ -1,6 +1,7 @@
 from django.urls import path
 
 from .import_views import MemoImportView
+from .insight_views import InsightDetailView, InsightListView, InsightPreviewView
 from .views import (
     MemoBatchDeleteView,
     MemoCreateView,
@@ -18,6 +19,9 @@ from .views import (
 from .sprout_views import SproutView, SproutActionView, SproutOptionsView
 
 urlpatterns = [
+    path('insights/preview', InsightPreviewView.as_view()),
+    path('insights', InsightListView.as_view()),
+    path('insights/<str:insight_id>', InsightDetailView.as_view()),
     path('sprouts/options', SproutOptionsView.as_view()),
     path('sprouts', SproutView.as_view()),
     path('sprouts/<str:sprout_id>', SproutView.as_view()),

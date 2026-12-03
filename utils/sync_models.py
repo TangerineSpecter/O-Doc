@@ -45,6 +45,7 @@ class SnapshotModels:
                 'system_settings.residentanalyticswork',
                 'system_settings.agenttokenusage',
                 'article.videonotejob',
+                'memos.memoinsightjob',
             }:
                 continue
             if str(item.get('model', '')).startswith('system_performance.'):

@@ -20,7 +20,7 @@ import {
     X,
 } from 'lucide-react';
 import {useNavigate} from 'react-router-dom';
-import {batchDeleteMemos, createMemo, deleteMemo, getMemoKnowledgeGraph, getMemoList, syncMemoVectors, updateMemo} from '../api/memo';
+import {batchDeleteMemos, createMemo, deleteMemo, getMemoDetail, getMemoKnowledgeGraph, getMemoList, syncMemoVectors, updateMemo} from '../api/memo';
 import type {CreateMemoParams, MemoItem, MemoKnowledgeGraph, MemoGraphNode, MemoSource} from '../types/api/memo';
 import {Select, type SelectOption} from '../components/common/Select';
 import {CodeBlock} from '../components/Article/MarkdownElements';
@@ -29,6 +29,7 @@ import {useToast} from '../components/common/ToastProvider';
 import KnowledgeGraphPanel from '../components/Memos/KnowledgeGraphPanel';
 import MemoEditModal from '../components/Memos/MemoEditModal';
 import MemoImportModal from '../components/Memos/MemoImportModal';
+import MemoInsightModal from '../components/Memos/MemoInsightModal';
 import MemoCard from '../components/Memos/MemoCard';
 import MemoShareModal from '../components/Memos/MemoShareModal';
 import MemosSidebar from '../components/Memos/MemosSidebar';
@@ -82,6 +83,7 @@ export default function MemosPage() {
     const [tag, setTag] = useState('');
     const [keyword, setKeyword] = useState('');
     const [selectedTag, setSelectedTag] = useState('');
+    const [insightOpen, setInsightOpen] = useState(false);
     const [creatorScope, setCreatorScope] = useState<MemoCreatorScope>('all');
     const [selectedCreator, setSelectedCreator] = useState('');
     const [selectedCreatorSnapshot, setSelectedCreatorSnapshot] = useState<MemoCreatorOption | null>(null);
@@ -228,6 +230,10 @@ export default function MemosPage() {
             .map(([name, count]) => ({name, count, depth: name.split('/').length - 1}))
             .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
     }, [creatorFilteredMemos]);
+    const insightTags = useMemo(() => [...new Set(memos.flatMap(memo => {
+        const parts = memo.tag.split('/').map(part => part.trim()).filter(Boolean);
+        return parts.map((_, index) => parts.slice(0, index + 1).join('/'));
+    }))].sort((a, b) => a.localeCompare(b, 'zh-CN')), [memos]);
     const totalCharacters = useMemo(() => visibleMemos.reduce((total, memo) => total + memo.content.length, 0), [visibleMemos]);
     const latestMemoTime = visibleMemos[0]?.createdAt ? formatDate(visibleMemos[0].createdAt) : '暂无记录';
     const visibleGraphData = useMemo(() => {
@@ -759,6 +765,16 @@ export default function MemosPage() {
                 />
             )}
 
+            {insightOpen && <MemoInsightModal initialTag={selectedTag} tags={insightTags}
+                onClose={() => setInsightOpen(false)} onSource={async id => {
+                    try {
+                        const memo = await getMemoDetail(id);
+                        setInsightOpen(false);
+                        openEditModal(memo);
+                    } catch {
+                        showToast('原笔记已不可用', 'info');
+                    }
+                }} />}
             {randomWalkMemo && (
                 <RandomWalkModal
                     memo={randomWalkMemo}
@@ -1015,6 +1031,10 @@ export default function MemosPage() {
                                 <Shuffle className="h-3 w-3" />
                                 <span>漫步</span>
                             </button>
+                            <button type="button" onClick={() => setInsightOpen(true)}
+                                    className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-full border border-orange-200 bg-orange-50 px-3 text-xs font-semibold text-orange-800">
+                                <Sparkles className="size-3.5"/>AI 洞察
+                            </button>
                             <button
                                 type="button"
                                 onClick={() => setSelectedTag('')}
@@ -1081,6 +1101,7 @@ export default function MemosPage() {
                             normalizedKeyword={normalizedKeyword}
                             tagFilters={tagFilters}
                             onPickRandomMemo={pickRandomMemo}
+                            onOpenInsight={() => setInsightOpen(true)}
                             onSelectedTagChange={setSelectedTag}
                             renderTagLabel={renderTagLabel}
                         />

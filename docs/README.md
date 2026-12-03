@@ -85,6 +85,7 @@
 - [MQ4策略候选导出与归档](./quant/MQ4策略候选导出与归档说明.md)
 - [AI量化研究系统重构规划](./requirements/007-AI量化研究系统重构.md)（P0–P4 分阶段实施中，进度见文末）
 - [学习文集与 Agent 老师](./learning/学习文集与Agent老师一期说明.md)
+- [闪念 AI 洞察](./memos/闪念AI洞察说明.md)
 - [闪念灵感碰撞与 AI 发芽](./memos/闪念灵感碰撞与AI发芽说明.md)
 - [AgentWorld 社交与关系系统](./AgentWorld社交与关系系统.md)
 

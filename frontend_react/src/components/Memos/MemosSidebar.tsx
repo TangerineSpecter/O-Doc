@@ -1,5 +1,5 @@
 import React from 'react';
-import { BarChart2, Clock, FileText, Hash, Pin, Shuffle } from 'lucide-react';
+import { BarChart2, Clock, FileText, Hash, Pin, Shuffle, Sparkles } from 'lucide-react';
 
 interface MemoTagFilter {
   name: string;
@@ -17,6 +17,7 @@ interface MemosSidebarProps {
   normalizedKeyword: string;
   tagFilters: MemoTagFilter[];
   onPickRandomMemo: () => void;
+  onOpenInsight: () => void;
   onSelectedTagChange: (tag: string) => void;
   renderTagLabel: (tagPath: string) => React.ReactNode;
 }
@@ -31,6 +32,7 @@ export default function MemosSidebar({
   normalizedKeyword,
   tagFilters,
   onPickRandomMemo,
+  onOpenInsight,
   onSelectedTagChange,
   renderTagLabel,
 }: MemosSidebarProps) {
@@ -140,6 +142,15 @@ export default function MemosSidebar({
           </span>
         </button>
       </div>
+
+      <button type="button" onClick={onOpenInsight}
+              className="hidden w-full items-center gap-3 rounded-xl border border-slate-200 bg-white p-4 text-left shadow-sm transition hover:border-orange-300 hover:bg-orange-50/40 lg:flex">
+        <Sparkles className="h-5 w-5 shrink-0 text-orange-700" />
+        <span>
+          <span className="block text-sm font-bold text-slate-900">AI 洞察</span>
+          <span className="mt-0.5 block text-xs text-slate-600">按时间和标签回顾闪念</span>
+        </span>
+      </button>
 
       {/* 桌面端专属卡片：标签筛选列表（移动端改为顶层横向滑动条） */}
       <div className="hidden lg:block rounded-xl border border-slate-200 bg-white p-4 shadow-sm">

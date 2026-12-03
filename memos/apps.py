@@ -9,3 +9,5 @@ class MemosConfig(AppConfig):
     def ready(self):
         from .sprout_worker import start_worker
         start_worker()
+        from .insight_worker import start_worker as start_insight_worker
+        start_insight_worker()

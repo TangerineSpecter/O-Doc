@@ -76,3 +76,4 @@ class Memo(models.Model):
 
 from .sprout_models import Sprout, SproutJob, MemoCapture, MemoCaptureAuthorization  # noqa: E402,F401
 from .diary_models import DiaryEntry  # noqa: E402,F401
+from .insight_models import MemoInsight, MemoInsightJob  # noqa: E402,F401

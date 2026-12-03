@@ -778,6 +778,10 @@ class SyncManager:
         from system_settings.agent_world.memory.sync import validate_source as validate_memories, metadata as memory_metadata, merge_aggregates
         guard('居民记忆', lambda: validate_memories(local_data, memory_metadata(local_data)))
         guard('居民记忆', lambda: validate_memories(remote.get('data') or [], remote.get('meta')))
+        from memos.insight_sync import validate as validate_insights
+        validate_insights(local_data)
+        validate_insights(remote.get('data') or [])
+        validate_insights((base or {}).get('data') or [])
         remote_revisions = remote.get('revisions') or {}
         result, result_revisions, summary = merge_records(
             base, local_data, local_revisions, remote,

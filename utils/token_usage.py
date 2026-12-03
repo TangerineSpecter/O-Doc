@@ -13,7 +13,8 @@ def usage_context() -> dict | None:
 
 
 @contextmanager
-def usage_scope(*, agent=None, task=None, record=None, purpose: str | None = None, phase: str | None = None, owner_id: str | None = None):
+def usage_scope(*, agent=None, task=None, record=None, purpose: str | None = None, phase: str | None = None,
+                owner_id: str | None = None, capture_content: bool | None = None):
     details = dict(_scope.get() or {})
     for prefix, obj in (('agent', agent), ('task', task), ('record', record)):
         if obj is not None:
@@ -29,6 +30,8 @@ def usage_scope(*, agent=None, task=None, record=None, purpose: str | None = Non
         details['purpose'] = purpose
     if phase is not None:
         details['phase'] = phase
+    if capture_content is not None:
+        details['capture_content'] = capture_content
     token = _scope.set(details)
     try:
         yield

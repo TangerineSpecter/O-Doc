@@ -25,6 +25,7 @@ LOCAL_ONLY_MODEL_LABELS = frozenset({
     'system_performance.performancesample', 'system_performance.performanceflushbatch',
     'system_performance.databasestatsnapshot', 'system_performance.performanceinflight',
     'memos.sproutjob',
+    'memos.memoinsightjob',
     'memos.memocaptureauthorization',
     'system_settings.combatruntime', 'system_settings.fishingruntime', 'system_settings.tournamentruntime',
     'system_settings.agentmemorylease',
