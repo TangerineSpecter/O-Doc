@@ -9,7 +9,7 @@ from django.db.models.functions import Collate, Concat
 from django.utils import timezone
 
 from system_settings.models import SyncEntityState
-from system_settings.sync_state import LOCAL_ONLY_SYSTEM_SETTING_KEYS
+from system_settings.sync_state import LOCAL_ONLY_MODEL_LABELS, LOCAL_ONLY_SYSTEM_SETTING_KEYS
 from .sync_merge import revision_key
 
 
@@ -24,9 +24,20 @@ def digest_entries(entries):
     return count, digest.hexdigest()
 
 
-def local_revision_rows(*, ordered=False):
-    states = SyncEntityState.objects.exclude(
+def synchronized_states():
+    return SyncEntityState.objects.exclude(model_label__in=LOCAL_ONLY_MODEL_LABELS).exclude(
         model_label='system_settings.systemsetting', object_pk__in=LOCAL_ONLY_SYSTEM_SETTING_KEYS)
+
+
+def is_device_local_revision(key):
+    label, _, pk = key.partition(':')
+    return label in LOCAL_ONLY_MODEL_LABELS or (
+        label == 'system_settings.systemsetting' and pk in LOCAL_ONLY_SYSTEM_SETTING_KEYS
+    )
+
+
+def local_revision_rows(*, ordered=False):
+    states = synchronized_states()
     if ordered:
         # The protocol sorts the entire "model:identity" string by Unicode code point.
         # A prefix model name sorts differently as a tuple (e.g. "a1:" before "a:").
@@ -47,7 +58,8 @@ def local_manifest_entries(device):
 @transaction.atomic
 def apply_revision_rows(revisions, normalize_time):
     fields = ['content_hash', 'revision_at', 'origin_device', 'is_deleted']
-    for label, keys in groupby(sorted(revisions), key=lambda key: key.split(':', 1)[0]):
+    keys_to_apply = sorted(key for key in revisions if not is_device_local_revision(key))
+    for label, keys in groupby(keys_to_apply, key=lambda key: key.split(':', 1)[0]):
         while batch := list(islice(keys, 500)):
             incoming = {}
             for key in batch:

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from django.core import serializers
 from utils.sync_datetime import normalize_datetime_fraction
+from .archive_projection import ARCHIVE_SCHEMA_VERSION, point, validate as validate_archive
 from .models import FishingCatalog, FishingConfig, FishingProfile, FishingTrip, FishingEvent, FishingIntegrity
 from .rules import capture_probability, experience_for, duel_result, candidates
 from .constants import energy_action_id
@@ -37,9 +38,12 @@ def metadata(data=None):
     if data is None:
         from .analytics_models import FishingTripCoverage, FishingTripDay
         has_daily = FishingTripCoverage.objects.exists() or FishingTripDay.objects.exists()
+        has_archive = FishingIntegrity.objects.exclude(archived={}).exists()
     else:
         has_daily = any(row['model'] in (COVERAGE, DAY) for row in data)
-    return {'fishing_schema_version': 2 if has_daily else 1, 'fishing_owners': sorted(owners)}
+        has_archive = any(row['model'] == INTEGRITY and row['fields'].get('archived') for row in data)
+    return {'fishing_schema_version': ARCHIVE_SCHEMA_VERSION if has_archive else 2 if has_daily else 1,
+            'fishing_owners': sorted(owners)}
 
 
 def selected(data, owner):
@@ -66,7 +70,12 @@ def selected(data, owner):
 
 
 def digest(data, owner):
-    return hashlib.sha256(json.dumps(selected(data, owner), sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    archived = next((row['fields'].get('archived') for row in data
+                     if row['model'] == INTEGRITY and str(row['pk']) == owner), None)
+    source = selected(data, owner)
+    if archived:
+        source = {'records': source, 'archived': archived}
+    return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def validate_source(data, meta=None, *, check_digest=True):
@@ -78,7 +87,7 @@ def validate_source(data, meta=None, *, check_digest=True):
 
 def _validate(data, meta, check_digest):
     version = (meta or {}).get('fishing_schema_version', 0)
-    if type(version) is not int or not 0 <= version <= 2:
+    if type(version) is not int or not 0 <= version <= ARCHIVE_SCHEMA_VERSION:
         fail('快照版本过新，请升级所有设备')
     tables = defaultdict(dict)
     for row in data:
@@ -103,6 +112,22 @@ def _validate(data, meta, check_digest):
             fail('逐竿事实缺少出钓')
         grouped[str(event['trip'])].append((key, event))
     xp, balances = Counter(), Counter()
+    archived = {}
+    checks = table('fishingintegrity')
+    for owner, marker in checks.items():
+        residents = marker.get('archived', {})
+        if not isinstance(residents, dict) or (residents and (owner not in configs or meta is not None and version < 3)):
+            fail('钓鱼归档缺少账号或同步版本')
+        for actor, archive in residents.items():
+            if profiles.get(actor, {}).get('owner_id') != owner:
+                fail('钓鱼归档缺少居民档案')
+            validate_archive(archive)
+            for sku, quantity in archive['stock'].items():
+                if not sku.startswith(('bait.', 'fish.')) or type(quantity) is not int:
+                    fail('钓鱼归档物资无效')
+                balances[(owner, actor, sku)] += quantity
+            xp[(owner, actor)] += archive['experience']
+            archived[actor] = archive['through']
     live_actors = set()
     for key, trip in trips.items():
         owner, actor = trip['owner_id'], trip['actor_id']
@@ -110,6 +135,8 @@ def _validate(data, meta, check_digest):
         profile = profiles.get(actor)
         if not config or not profile or profile['owner_id'] != owner:
             fail('出钓归属或成长档案缺失')
+        if trip['ended_at'] and actor in archived and point(trip['ended_at'], key) <= archived[actor]:
+            fail('钓鱼旧明细与已归档结算重复')
         life = table('lifeitem').get(trip['life_item_id'])
         if not life or life['actor_id'] != actor or life['owner_id'] != owner or life['activity'] != 'fishing':
             fail('出钓缺少对应居民日程')
@@ -288,7 +315,6 @@ def _validate(data, meta, check_digest):
     if any(actual[k] != balances[k] for k in set(actual)|set(balances)):
         fail('鱼饵或鱼类的购买、携带、消耗、捕获与交易库存不一致')
     if check_digest:
-        checks = table('fishingintegrity')
         if set(checks) != set(configs): fail('缺少完整性检查点')
         for owner in configs:
             if checks[owner]['digest'] != digest(data,owner): fail('目录、成长、物资或执行事实残缺')
@@ -302,10 +328,13 @@ def database_data():
     from ..travel_models import AgentInventoryItem
     from ..models import WorldLedger
     from system_settings.models import WorldAction
+    from utils.sync_datetime import SyncJSONEncoder
+    from .analytics_models import FishingTripCoverage, FishingTripDay
     result = []
     for model in (FishingCatalog,FishingConfig,FishingProfile,FishingTrip,FishingEvent,FishingIntegrity,
+                  FishingTripCoverage, FishingTripDay,
                   LifeItem,MarketBatch,MarketListing,MarketTransaction,AgentInventoryItem,WorldAction,WorldLedger):
-        result.extend(json.loads(serializers.serialize('json', model.objects.all())))
+        result.extend(json.loads(serializers.serialize('json', model.objects.all(), cls=SyncJSONEncoder)))
     return result
 
 

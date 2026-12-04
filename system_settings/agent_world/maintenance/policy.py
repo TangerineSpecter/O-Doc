@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import os
 
 DISABLED_VALUES = frozenset({'0', 'false', 'no', 'off'})
+DEFAULT_COMBAT_KEEP_BATTLES = 1
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 3650) -> int:
@@ -37,7 +38,7 @@ def load_policy() -> ArchivePolicy:
     return ArchivePolicy(
         enabled=archive_enabled(),
         seal_cutoff_days=_env_int('ODOC_ARCHIVE_SEAL_DAYS', 2, minimum=1, maximum=90),
-        combat_keep_battles=_env_int('ODOC_COMBAT_KEEP_BATTLES', 3, minimum=1, maximum=50),
+        combat_keep_battles=_env_int('ODOC_COMBAT_KEEP_BATTLES', DEFAULT_COMBAT_KEEP_BATTLES, minimum=1, maximum=50),
         token_detail_days=_env_int('ODOC_TOKEN_DETAIL_DAYS', 30, minimum=1, maximum=365),
         world_detail_days=_env_int('ODOC_WORLD_DETAIL_DAYS', 14, minimum=2, maximum=365),
         world_action_days=_env_int('ODOC_WORLD_ACTION_DAYS', 7, minimum=2, maximum=365),

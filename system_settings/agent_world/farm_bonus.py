@@ -48,6 +48,15 @@ def validate_bonus_chain(state: dict, operations: list) -> None:
     from utils.sync_manager import SyncError
     remainders = {}
     try:
+        archived_remainders = state.get('archive_yield_remainders') or {}
+        if not isinstance(archived_remainders, dict):
+            raise ValueError('归档增产余量基线无效')
+        for sku, raw_val in archived_remainders.items():
+            val = Decimal(str(raw_val))
+            if not val.is_finite() or not 0 <= val < 1:
+                raise ValueError('归档增产余量基线无效')
+            if val:
+                remainders[str(sku)] = str(val)
         keys = state.get('yield_bonus_keys', [])
         facts = [op.pk for op in operations if 'production_bonus' in op.result]
         if keys != facts:

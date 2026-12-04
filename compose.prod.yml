@@ -49,6 +49,7 @@ services:
       ODOC_FISHING_DAILY_BACKFILL: ${ODOC_FISHING_DAILY_BACKFILL:-0}
       ODOC_SYSTEM_LOG_DIR: /app/runtime/system_logs
       ODOC_TOKEN_USAGE_DETAIL_DIR: /app/runtime/token_usage_details
+      ODOC_TOKEN_USAGE_DETAIL_MAX_MB: ${ODOC_TOKEN_USAGE_DETAIL_MAX_MB:-200}
       ODOC_CHROMA_PATH: /app/runtime/chroma_data
     volumes:
       - ./deploy/runtime/video_notes:/app/runtime/video_notes

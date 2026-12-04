@@ -78,6 +78,7 @@ class FishingEvent(LifeTimedModel):
 class FishingIntegrity(LifeTimedModel):
     id = models.CharField(primary_key=True, max_length=40)
     digest = models.CharField(max_length=64)
+    archived = models.JSONField(default=dict, blank=True)
 
     class Meta:
         app_label = 'system_settings'

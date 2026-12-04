@@ -34,7 +34,7 @@ def project_day(request, owner, day, include_daily):
             if event.category in ('social', 'publication', 'lottery') and not event.key.startswith('moment'):
                 keyed.append([event.key, event.priority, *fields])
             else:
-                events[fields] += 1
+                events[fields] += event.count
     ledger = defaultdict(Decimal)
     for row in facts.ledger:
         ledger[row.agent_id, row.kind, row.amount > 0] += row.amount

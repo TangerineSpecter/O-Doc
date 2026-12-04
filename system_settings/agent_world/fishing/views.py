@@ -70,10 +70,13 @@ class FishingView(APIView):
             actor_ids = [a.pk for a in actors]
             rules = current(owner)
             profiles = {p.pk: p for p in FishingProfile.objects.filter(pk__in=actor_ids, owner_id=owner)}
+            from .archive_projection import archived_residents
+            archived = archived_residents(owner)
             return success_result({'enabled': bool(config and config.enabled),
                 'active': [trip_data(row, event_summary=event_summaries[row.pk]) for row in active],
                 'items': [trip_data(row, event_summary=event_summaries[row.pk]) for row in history], 'total': total_history, 'page': number,
-                'residents': [{'id': a.pk, 'name': a.name, **summary(owner, a.pk, rules=rules, profile=profiles.get(a.pk), profile_loaded=True)} for a in actors]})
+                'residents': [{'id': a.pk, 'name': a.name, **summary(owner, a.pk, rules=rules,
+                    profile=profiles.get(a.pk), profile_loaded=True, archive=archived.get(a.pk, {}))} for a in actors]})
         except ValueError as exc:
             return valid_result(str(exc), status=400)
 

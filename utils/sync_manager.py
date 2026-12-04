@@ -18,6 +18,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from system_settings.sync_state import LOCAL_ONLY_SYSTEM_SETTING_KEYS, canonical_hash, get_device_id, suspend_tracking
 from system_settings.agent_world.farm_gate import guarded as farm_sync_guard
+from system_settings.agent_world.fishing.archive_projection import ARCHIVE_SCHEMA_VERSION as FISHING_SCHEMA_VERSION
 from learning.locking import snapshot_guard as learning_sync_guard
 from novel.locking import snapshot_guard as novel_sync_guard
 from quant.locking import snapshot_guard as quant_sync_guard
@@ -34,7 +35,10 @@ from .sync_policy import (
     ensure_not_aborted,
     schema_guard,
 )
-from .sync_revision_index import apply_revision_rows, digest_entries, local_manifest_entries, local_revision_rows
+from .sync_revision_index import (
+    apply_revision_rows, digest_entries, is_device_local_revision, local_manifest_entries,
+    local_revision_rows, synchronized_states,
+)
 from .sync_repository import SnapshotRepository
 from .sync_media import SnapshotMedia
 from .sync_models import SnapshotModels
@@ -233,7 +237,7 @@ class SyncManager:
             raise NonRetryableSyncError('闪念发芽快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('combat_schema_version', 0) > 20:
             raise NonRetryableSyncError('战斗快照版本过新，请升级所有设备')
-        if remote_meta and remote_meta.get('fishing_schema_version', 0) > 2:
+        if remote_meta and remote_meta.get('fishing_schema_version', 0) > FISHING_SCHEMA_VERSION:
             raise NonRetryableSyncError('钓鱼快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('tournament_schema_version', 0) > 2:
             raise NonRetryableSyncError('武道大会快照版本过新，请升级所有设备')
@@ -316,7 +320,8 @@ class SyncManager:
         if remote_meta and remote_meta.get('quant_schema_version', 0) > quant_schema_version:
             raise SyncError('量化快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('combat_schema_version',0)>20:raise SyncError('战斗快照版本过新，请升级所有设备')
-        if remote_meta and remote_meta.get('fishing_schema_version',0)>2:raise SyncError('钓鱼快照版本过新，请升级所有设备')
+        if remote_meta and remote_meta.get('fishing_schema_version', 0) > FISHING_SCHEMA_VERSION:
+            raise SyncError('钓鱼快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('tournament_schema_version', 0) > 2:raise SyncError('武道大会快照版本过新，请升级所有设备')
         if remote_meta and remote_meta.get('alchemy_schema_version', 0) > 2:
             raise SyncError('炼金快照版本高于本机，请升级后恢复。')
@@ -585,7 +590,7 @@ class SyncManager:
                 is_deleted,
             )
             for row_id, model_label, object_pk, content_hash, revision_at, origin_device, is_deleted
-            in SyncEntityState.objects.values_list(
+            in synchronized_states().values_list(
                 'id',
                 'model_label',
                 'object_pk',
@@ -601,6 +606,8 @@ class SyncManager:
         now = timezone.now()
 
         for key, item in item_map(data_list).items():
+            if is_device_local_revision(key):
+                continue
             entry = states.get(key)
             item_hash = canonical_hash(item.get('fields') or {})
             if entry is None:
@@ -698,6 +705,8 @@ class SyncManager:
         guard('钓鱼', lambda: validate_fishing(local_data))
         guard('抽奖', lambda: validate_lottery(remote.get('data') or [], remote.get('meta')))
         guard('钓鱼', lambda: validate_fishing(remote.get('data') or [], remote.get('meta')))
+        from system_settings.agent_world.fishing.archive_merge import reconcile_archives
+        base, local_data, local_revisions, remote = reconcile_archives(base, local_data, local_revisions, remote)
         guard('抽奖冲突', lambda: lottery_conflicts(local_data, remote.get('data') or []))
         from system_settings.agent_world.tournament_sync import validate_source as validate_tournaments, validate_conflicts as tournament_conflicts
         guard('武道大会', lambda: validate_tournaments(local_data))
@@ -834,6 +843,7 @@ class SyncManager:
             allow_exploration_review_mismatch=relax_integrity,
         )
         revisions = revisions if revisions is not None else self._build_revision_manifest(data_list)
+        revisions = {key: row for key, row in revisions.items() if not is_device_local_revision(key)}
         sparse_cities = travel_sync.enabled()
         if sparse_cities:
             data_list, revisions = travel_sync.compact(data_list, revisions)
@@ -1079,6 +1089,11 @@ class SyncManager:
 
     def _revisions_match_stored_index(self, remote_revisions):
         self._repair_miskeyed_revisions()
+        # Republish a legacy manifest once so retired telemetry revisions stop
+        # falling back to a full manifest download on every aligned sync.
+        if any(is_device_local_revision(key) and not self._revision_key_is_device_local(key)
+               for key in remote_revisions):
+            return False
         expected_count = sum(not self._revision_key_is_device_local(key) for key in remote_revisions)
         count = 0
         for label, pk, content_hash, at, _, deleted in local_revision_rows():

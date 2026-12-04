@@ -1,15 +1,21 @@
-"""Deep battle-count-based combat archiving with lossless discovery persistence."""
+"""Deep battle-count-based combat archiving with lossless discovery persistence and strict sync invariants."""
 from collections import Counter
 from datetime import datetime, time, timedelta
 import logging
 from django.db import transaction
-from django.db.models import Min
+from django.db.models import Max, Min
+from django.db.models.fields.json import KT
 from django.utils import timezone
+
 from utils.sync_policy import SyncError
 
 from ..analytics.archive import DEFAULT_SEAL_CUTOFF_DAYS, enqueue, sealed_days_for
 from ..farm_gate import guarded
+from ..life_models import LifeInterleavingState, LifeItem, LifeRevision
+from ..life_sync import checkpoint_all as checkpoint_life
 from ..life_time import SHANGHAI, local_time, storage_time
+from ..maintenance.policy import DEFAULT_COMBAT_KEEP_BATTLES
+from ..maintenance.detail_archive import archive_market_details
 from ..maintenance.sync_state_prune import delete_with_sync_state
 from ..market_models import MarketListing
 from .analytics_models import (
@@ -18,7 +24,7 @@ from .analytics_models import (
     CombatPartySettlement,
     CombatSoloSettlement,
 )
-from .archive import _inventory_stock
+from .archive import _inventory_stock, append_checkpoint
 from .facts import frame_digest
 from .history_snapshot import OPEN
 from .migration_guard import is_protected
@@ -32,10 +38,19 @@ from .models import (
     Exploration,
 )
 from .party_models import AdventureEvent, AdventureMember, AdventureParty, AdventureWave
+from .reservation_models import AdventurePlanningDay, AdventureReservation
+from .retention_replay import personal_outcomes
 from .stock_validation import stock_changes
 
-DEFAULT_KEEP_BATTLES = 3
 logger = logging.getLogger(__name__)
+
+
+def _validate_archive_snapshot() -> None:
+    from .retention_cleanup import _snapshot
+    from .sync import metadata, validate_source
+
+    data = _snapshot()
+    validate_source(data, metadata(data))
 
 
 def normalize_discoveries(raw) -> dict[str, list[str]]:
@@ -111,9 +126,10 @@ def _extract_settlement_kills(settlements, actor_id: str | None = None) -> dict[
     return per_actor
 
 
-def _active_listed_equipment_ids(owner: str) -> set[str]:
+def _listed_equipment_ids(owner: str) -> set[str]:
+    """Protect equipment referenced by ANY surviving MarketListing (reconcile_market validates sold/withdrawn too)."""
     listed: set[str] = set()
-    for item in MarketListing.objects.filter(owner_id=owner, status='active').values_list('item', flat=True):
+    for item in MarketListing.objects.filter(owner_id=owner).values_list('item', flat=True):
         source = (item or {}).get('source') if isinstance(item, dict) else None
         if isinstance(source, dict) and source.get('kind') == 'combat_equipment' and source.get('equipment_id'):
             listed.add(str(source['equipment_id']))
@@ -131,403 +147,739 @@ def _kept_equipment_refs(kept_runs) -> set[str]:
     return refs
 
 
-def _run_touched_days(run: Exploration, depart_at, party_bounds: dict) -> set:
+def _run_touched_days(run: Exploration, depart_at, party_bounds: dict, party_days: dict) -> set:
     days = set()
     for dt in (run.created_at, run.ended_at, depart_at):
         if dt is not None:
             days.add(local_time(dt).date())
     party_id = (run.snapshot or {}).get('party_id') if isinstance(run.snapshot, dict) else None
-    if party_id and party_id in party_bounds:
-        p_created, p_ends = party_bounds[party_id]
-        if p_created is not None:
-            days.add(local_time(p_created).date())
-        if p_ends is not None:
-            days.add(local_time(p_ends).date())
+    if party_id:
+        days.update(party_days.get(party_id, set()))
+        if party_id in party_bounds:
+            p_created, p_ends = party_bounds[party_id]
+            if p_created is not None:
+                days.add(local_time(p_created).date())
+            if p_ends is not None:
+                days.add(local_time(p_ends).date())
     return days
 
 
-def _archive_single_actor(profile: CombatProfile, *, keep_battles: int,
-                          seal_cutoff_days: int, dry_run: bool, current_now) -> dict:
-    actor = profile.pk
-    owner = profile.owner_id
-    if (Exploration.objects.filter(actor_id=actor, status__in=OPEN).exists()
-            or AdventureMember.objects.filter(actor_id=actor, active=True).exists()):
-        return {'skipped_busy': 1}
-
+def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battles: int,
+                        seal_cutoff_days: int, max_parties: int, market_retention_days: int,
+                        dry_run: bool, current_now) -> dict:
+    """Compute a party-atomic, checkpoint-anchored, reservation-consistent archive plan for one owner."""
     recent_day = local_time(current_now).date() - timedelta(days=max(1, int(seal_cutoff_days)))
     recent_cutoff = storage_time(datetime.combine(recent_day, time.min, SHANGHAI))
 
-    completed_runs = list(
-        Exploration.objects.filter(actor_id=actor, owner_id=owner, ended_at__isnull=False)
+    actor_ids = [p.pk for p in profiles]
+    # Transient preparing/settling states skip the actor for this round; active/paused runs are protected
+    # individually while still allowing their strictly older sealed completed history (< anchor_cp) to retire.
+    transient_busy = set(
+        Exploration.objects.filter(owner_id=owner, actor_id__in=actor_ids, status__in=('preparing', 'settling'))
+        .values_list('actor_id', flat=True)
+    )
+    open_actors = (
+        set(Exploration.objects.filter(owner_id=owner, actor_id__in=actor_ids, status__in=OPEN)
+            .values_list('actor_id', flat=True))
+        | set(AdventureMember.objects.filter(owner_id=owner, actor_id__in=actor_ids, active=True)
+              .values_list('actor_id', flat=True))
+    )
+    eligible_profiles = [p for p in profiles if p.pk not in transient_busy]
+    eligible_actors = {p.pk for p in eligible_profiles}
+    idle_profiles = [p for p in profiles if p.pk not in open_actors]
+
+    # Load all completed runs for this owner, grouped by actor (newest first).
+    all_runs = list(
+        Exploration.objects.filter(owner_id=owner)
         .order_by('-ended_at', '-created_at', '-id')
     )
-    kept_runs = completed_runs[:keep_battles]
-    candidate_runs = completed_runs[keep_battles:]
+    runs_by_id = {r.pk: r for r in all_runs}
+    completed_by_actor: dict[str, list[Exploration]] = {aid: [] for aid in actor_ids}
+    protected_run_ids: set[str] = set()
+    for run in all_runs:
+        if run.ended_at is None or run.status in OPEN or run.actor_id not in eligible_actors:
+            protected_run_ids.add(run.pk)
+        else:
+            completed_by_actor.setdefault(run.actor_id, []).append(run)
 
-    # Collect touched days for candidate runs and enforce sealing gate.
+    # Keep latest `keep_battles` completed runs per actor.
+    candidate_runs: list[Exploration] = []
+    for actor, runs in completed_by_actor.items():
+        for run in runs[:keep_battles]:
+            protected_run_ids.add(run.pk)
+        candidate_runs.extend(runs[keep_battles:])
+
+    # Collect party metadata & member map for this owner.
+    parties = list(AdventureParty.objects.filter(owner_id=owner))
+    party_by_id = {p.pk: p for p in parties}
+    party_bounds = {p.pk: (p.created_at, p.ends_at) for p in parties}
+    party_days: dict[str, set] = {}
+    for pid, day in CombatPartyDay.objects.filter(owner_id=owner).values_list('party_id', 'day'):
+        party_days.setdefault(pid, set()).add(day)
+
+    members_by_party: dict[str, set[str]] = {}
+    party_by_run: dict[str, str] = {}
+    for pid, run_id, active in AdventureMember.objects.filter(owner_id=owner).values_list(
+        'party_id', 'exploration_id', 'active',
+    ):
+        members_by_party.setdefault(pid, set()).add(run_id)
+        party_by_run[run_id] = pid
+        if active:
+            protected_run_ids.add(run_id)
+
+    # Sealing gate for candidate runs, parties, and reservations.
     candidate_ids = [r.pk for r in candidate_runs]
     depart_times = dict(
-        CombatFact.objects.filter(actor_id=actor, exploration_id__in=candidate_ids, kind='depart')
+        CombatFact.objects.filter(owner_id=owner, exploration_id__in=candidate_ids, kind='depart')
         .values_list('exploration_id', 'created_at')
     ) if candidate_ids else {}
-    party_ids = {
-        str((r.snapshot or {}).get('party_id'))
-        for r in candidate_runs
-        if isinstance(r.snapshot, dict) and (r.snapshot or {}).get('party_id')
-    }
-    party_bounds = {
-        row['id']: (row['created_at'], row['ends_at'])
-        for row in AdventureParty.objects.filter(pk__in=party_ids).values('id', 'created_at', 'ends_at')
-    } if party_ids else {}
 
-    all_candidate_days = set()
-    run_days_map = {}
+    all_days: set = set()
+    run_days_map: dict[str, set] = {}
     for run in candidate_runs:
-        days = _run_touched_days(run, depart_times.get(run.pk), party_bounds)
+        days = _run_touched_days(run, depart_times.get(run.pk), party_bounds, party_days)
         run_days_map[run.pk] = days
-        all_candidate_days.update(days)
+        all_days.update(days)
 
-    sealed = sealed_days_for(owner, all_candidate_days)
-    unsealed_days = {d for d in all_candidate_days if d <= recent_day and d not in sealed}
+    for p in parties:
+        p_days = set(party_days.get(p.pk, set()))
+        if p.created_at:
+            p_days.add(local_time(p.created_at).date())
+        if p.ends_at:
+            p_days.add(local_time(p.ends_at).date())
+        party_days[p.pk] = p_days
+        all_days.update(p_days)
+
+    reservations = list(AdventureReservation.objects.filter(owner_id=owner).select_related('planning_day'))
+    for res in reservations:
+        if res.planning_day_id:
+            all_days.add(res.planning_day.day)
+
+    sealed = sealed_days_for(owner, all_days)
+    unsealed_days = {d for d in all_days if d <= recent_day and d not in sealed}
     if unsealed_days and not dry_run:
         enqueue(owner, sorted(unsealed_days))
 
-    retire_runs = []
     unsealed_skipped = 0
     for run in candidate_runs:
         days = run_days_map[run.pk]
-        if days and days.issubset(sealed):
-            retire_runs.append(run)
-        else:
-            kept_runs.append(run)
-            unsealed_skipped += 1
+        if not days or not days.issubset(sealed) or (run.ended_at and run.ended_at >= recent_cutoff):
+            protected_run_ids.add(run.pk)
+            if days and not days.issubset(sealed):
+                unsealed_skipped += 1
 
-    kept_run_ids = {r.pk for r in kept_runs}
-    retire_run_ids = {r.pk for r in retire_runs}
+    # Protect non-completed, recent, or unsealed parties.
+    base_protected_party_ids: set[str] = set()
+    for p in parties:
+        p_days = party_days.get(p.pk, set())
+        if (p.status != 'completed' or not p.ends_at or p.ends_at >= recent_cutoff
+                or not p_days or not p_days.issubset(sealed)):
+            base_protected_party_ids.add(p.pk)
 
-    # Compute strict prefix cutoff sequence for CombatFact (keeps kept runs + recent window + at least 1 tail fact).
-    # Use Max(sequence where created_at < recent_cutoff) + 1 so an isolated skewed timestamp on an old row never blocks truncation.
-    from django.db.models import Max
-    min_kept_seq = (
-        CombatFact.objects.filter(actor_id=actor, exploration_id__in=kept_run_ids)
-        .aggregate(m=Min('sequence'))['m']
-        if kept_run_ids else None
-    )
-    max_old_seq = (
-        CombatFact.objects.filter(actor_id=actor, created_at__lt=recent_cutoff)
-        .aggregate(m=Max('sequence'))['m']
-    )
-    recent_boundary = (max_old_seq + 1) if max_old_seq is not None else 1
-    latest_seq = (
-        CombatFact.objects.filter(actor_id=actor)
-        .order_by('-sequence').values_list('sequence', flat=True).first()
-    )
-    seq_bounds = [s for s in (min_kept_seq, recent_boundary, latest_seq) if s is not None]
-    boundary = min(seq_bounds) if seq_bounds else None
+    # Pre-fetch per-actor fact sequence bounds per exploration, checkpoints, and chain boundaries.
+    chains_by_actor = {
+        c.pk: c for c in CombatIntegrity.objects.filter(pk__in=eligible_actors)
+    }
+    run_seq_bounds_by_actor: dict[str, dict[str, tuple[int, int]]] = {a: {} for a in eligible_actors}
+    for row in (
+        CombatFact.objects.filter(owner_id=owner, actor_id__in=eligible_actors)
+        .exclude(exploration_id='')
+        .values('actor_id', 'exploration_id')
+        .annotate(lo=Min('sequence'), hi=Max('sequence'))
+    ):
+        run_seq_bounds_by_actor[row['actor_id']][row['exploration_id']] = (row['lo'], row['hi'])
 
-    # Never retire a run that still has a CombatFact >= boundary.
-    if boundary is not None and retire_run_ids:
-        late_fact_runs = set(
-            CombatFact.objects.filter(
-                actor_id=actor, exploration_id__in=retire_run_ids, sequence__gte=boundary,
-            ).values_list('exploration_id', flat=True).distinct()
-        )
-        if late_fact_runs:
-            retire_run_ids -= late_fact_runs
-            kept_run_ids |= late_fact_runs
-            retire_runs = [r for r in retire_runs if r.pk not in late_fact_runs]
+    checkpoints_by_actor: dict[str, list[tuple[int, str, str]]] = {a: [] for a in eligible_actors}
+    for aid, seq, prev_hash, pk in (
+        CombatFact.objects.filter(owner_id=owner, actor_id__in=eligible_actors, kind='checkpoint')
+        .order_by('-sequence')
+        .values_list('actor_id', 'sequence', 'previous_hash', 'id')
+    ):
+        checkpoints_by_actor[aid].append((seq, prev_hash, pk))
 
-    # Identify sold EquipmentInstance eligible for pruning.
-    protected_equip_ids = set((profile.loadout or {}).values()) | _active_listed_equipment_ids(owner)
-    protected_equip_ids |= _kept_equipment_refs(
-        Exploration.objects.filter(pk__in=kept_run_ids).values_list('snapshot', flat=True)
+    recent_boundary_by_actor: dict[str, int] = {}
+    latest_seq_by_actor: dict[str, int | None] = {}
+    for row in (
+        CombatFact.objects.filter(owner_id=owner, actor_id__in=eligible_actors, created_at__lt=recent_cutoff)
+        .values('actor_id')
+        .annotate(m=Max('sequence'))
+    ):
+        recent_boundary_by_actor[row['actor_id']] = row['m'] + 1
+    for row in (
+        CombatFact.objects.filter(owner_id=owner, actor_id__in=eligible_actors)
+        .values('actor_id')
+        .annotate(m=Max('sequence'))
+    ):
+        latest_seq_by_actor[row['actor_id']] = row['m']
+
+    # Pre-load archived settlement personal_ranges so kept archived settlements never overlap archive_sequence.
+    archived_party_ranges: dict[str, list[dict]] = {}
+    for pid, content in CombatPartySettlement.objects.filter(
+        owner_id=owner, content__has_key='archive',
+    ).values_list('id', 'content'):
+        ranges = ((content or {}).get('archive') or {}).get('personal_ranges') or []
+        if ranges:
+            archived_party_ranges[pid] = ranges
+    archived_solo_ranges: dict[str, list[dict]] = {}
+    for rid, content in CombatSoloSettlement.objects.filter(
+        owner_id=owner, content__has_key='archive',
+    ).values_list('id', 'content'):
+        ranges = ((content or {}).get('archive') or {}).get('personal_ranges') or []
+        if ranges:
+            archived_solo_ranges[rid] = ranges
+
+    interleaving_item_ids = set(
+        LifeInterleavingState.objects.filter(owner_id=owner).exclude(item_id__isnull=True)
+        .values_list('item_id', flat=True)
     )
-    sold_equip_candidates = list(
-        EquipmentInstance.objects.filter(
-            owner_id=owner, actor_id=actor, sold=True, updated_at__lt=recent_cutoff,
-        ).exclude(pk__in=protected_equip_ids).values('id', 'template_id', 'snapshot', 'bound', 'updated_at')
+
+    # A sold listing and its transfer facts must retire in the same transaction.
+    sold_listings = MarketListing.objects.filter(owner_id=owner, status='sold').values('pk')
+    transfers_by_listing = {}
+    for listing_id, actor, sequence, kind, transaction_id in (
+        CombatFact.objects.filter(owner_id=owner, kind__in=('gear_trade_in', 'gear_trade_out'))
+        .order_by().annotate(listing_id=KT('payload__listing_id'), transaction_id=KT('payload__transaction_id'))
+        .filter(listing_id__in=sold_listings)
+        .values_list('listing_id', 'actor_id', 'sequence', 'kind', 'transaction_id')
+    ):
+        transfers_by_listing.setdefault(listing_id, []).append((actor, sequence, kind, transaction_id))
+    market_bounds = {}
+    shared_facts = list(
+        CombatFact.objects.filter(owner_id=owner, payload__has_key='shared_event_id')
+        .order_by().annotate(event_id=KT('payload__shared_event_id'))
+        .values_list('actor_id', 'sequence', 'event_id')
     )
-    sold_days = {local_time(row['updated_at']).date() for row in sold_equip_candidates if row.get('updated_at')}
-    sealed_sold = sealed_days_for(owner, sold_days)
-    sold_rows_eligible = [
-        row for row in sold_equip_candidates
-        if row.get('updated_at') and local_time(row['updated_at']).date() in sealed_sold
+    event_parties = dict(AdventureEvent.objects.filter(owner_id=owner).order_by()
+                         .values_list('pk', 'party_id')) if shared_facts else {}
+
+    # Fixed-point closure across parties, reservations, and checkpoint-anchored sequence boundaries.
+    protected_party_ids = set(base_protected_party_ids)
+    anchor_by_actor: dict[str, tuple[int, str, str] | None] = {a: None for a in eligible_actors}
+    party_order = [p.pk for p in sorted(parties, key=lambda p: (p.ends_at or recent_cutoff, p.pk))]
+
+    # Protection only grows. Each extra pass adds at least one run or party.
+    while True:
+        prev_run_count = len(protected_run_ids)
+        prev_party_count = len(protected_party_ids)
+
+        # 1. Party closure: if any member run is protected, protect the whole party and all its member runs.
+        for rid in list(protected_run_ids):
+            pid = party_by_run.get(rid)
+            if pid:
+                protected_party_ids.add(pid)
+        for pid in list(protected_party_ids):
+            protected_run_ids.update(members_by_party.get(pid, set()))
+
+        # 2. Reservation closure: protect unsealed/active/referenced reservations and their linked runs/parties.
+        for res in reservations:
+            spec = res.snapshot if isinstance(res.snapshot, dict) else {}
+            res_party = spec.get('party_id') or ''
+            res_runs = {
+                str(m.get('run_id')) for m in (spec.get('members') or {}).values()
+                if isinstance(m, dict) and m.get('run_id')
+            }
+            res_items = {
+                str(m.get('item_id')) for m in (spec.get('members') or {}).values()
+                if isinstance(m, dict) and m.get('item_id')
+            }
+            res_day = res.planning_day.day if res.planning_day_id else None
+            must_keep = (
+                res.status not in ('completed', 'cancelled')
+                or res_day is None
+                or res_day >= recent_day
+                or res_day not in sealed
+                or bool(res_items & interleaving_item_ids)
+                or (res_party and res_party in protected_party_ids)
+                or bool(res_runs & protected_run_ids)
+            )
+            if must_keep:
+                if res_party:
+                    protected_party_ids.add(res_party)
+                    protected_run_ids.update(members_by_party.get(res_party, set()))
+                protected_run_ids.update(res_runs)
+
+        # 3. Checkpoint-anchored prefix boundary per eligible actor.
+        for actor in eligible_actors:
+            chain = chains_by_actor.get(actor)
+            cur_base = chain.archive_sequence if chain else 0
+            bounds_map = run_seq_bounds_by_actor.get(actor, {})
+            seq_bounds = []
+            for rid, (lo, _hi) in bounds_map.items():
+                if rid in protected_run_ids:
+                    seq_bounds.append(lo)
+            # Also stay strictly before any kept archived settlement's personal_ranges.
+            for pid in protected_party_ids:
+                for gap in archived_party_ranges.get(pid, ()):
+                    if gap.get('stream_id') == actor and isinstance(gap.get('first_sequence'), int):
+                        seq_bounds.append(gap['first_sequence'])
+            for rid in protected_run_ids:
+                for gap in archived_solo_ranges.get(rid, ()):
+                    if gap.get('stream_id') == actor and isinstance(gap.get('first_sequence'), int):
+                        seq_bounds.append(gap['first_sequence'])
+
+            seq_bounds.append(recent_boundary_by_actor.get(actor, 1))
+            if actor in market_bounds:
+                seq_bounds.append(market_bounds[actor])
+            latest_seq = latest_seq_by_actor.get(actor)
+            if latest_seq is not None:
+                seq_bounds.append(latest_seq)
+            boundary = min(seq_bounds) if seq_bounds else 0
+
+            # Pick highest checkpoint `cp` with `cur_base + 1 < cp.sequence <= boundary` that splits NO exploration.
+            chosen = None
+            for seq, prev_hash, pk in checkpoints_by_actor.get(actor, ()):
+                if seq > boundary:
+                    continue
+                if seq <= cur_base + 1:
+                    break
+                if not prev_hash:
+                    continue
+                if any(lo < seq <= hi for lo, hi in bounds_map.values()):
+                    continue
+                chosen = (seq, prev_hash, pk)
+                break
+            anchor_by_actor[actor] = chosen
+
+            if chosen is not None:
+                anchor_seq = chosen[0]
+                for rid, (_lo, hi) in bounds_map.items():
+                    if hi >= anchor_seq:
+                        protected_run_ids.add(rid)
+            else:
+                # Without a new checkpoint boundary, any run that still has CombatFact rows must stay intact.
+                for rid in bounds_map:
+                    protected_run_ids.add(rid)
+
+        for actor, sequence, event_id in shared_facts:
+            anchor = anchor_by_actor.get(actor)
+            if event_id in event_parties and (anchor is None or sequence >= anchor[0]):
+                protected_party_ids.add(event_parties[event_id])
+
+        if len(protected_run_ids) != prev_run_count or len(protected_party_ids) != prev_party_count:
+            continue
+        cutoffs = {actor: anchor[0] for actor, anchor in anchor_by_actor.items() if anchor is not None}
+        affected = {lid: facts for lid, facts in transfers_by_listing.items()
+                    if any(sequence < cutoffs.get(actor, 0) for actor, sequence, _, _ in facts)}
+        paired = {lid for lid, facts in affected.items()
+                  if len(facts) == 2 and {fact[2] for fact in facts} == {'gear_trade_in', 'gear_trade_out'}
+                  and facts[0][3] and facts[0][3] == facts[1][3]
+                  and all(sequence < cutoffs.get(actor, 0) for actor, sequence, _, _ in facts)}
+        retire_listings = set(archive_market_details(
+            owner=owner, retention_days=market_retention_days, now=current_now,
+            dry_run=True, listing_ids=paired, prefix_cutoffs=cutoffs,
+        )['listing_ids']) if paired else set()
+        if affected.keys() - retire_listings:
+            for lid in sorted(affected.keys() - retire_listings):
+                for actor, sequence, _, _ in affected[lid]:
+                    market_bounds[actor] = min(market_bounds.get(actor, sequence), sequence)
+            continue
+        retire_party_ids = [pid for pid in party_order if pid not in protected_party_ids]
+        deferred = retire_party_ids[max_parties:]
+        if not deferred:
+            break
+        # A deferred party keeps its chain ranges and its members' facts.
+        # Feed it back into the same closure before selecting final anchors.
+        protected_party_ids.update(deferred)
+
+    retire_party_set = set(retire_party_ids)
+
+    retire_run_ids = [
+        r.pk for r in candidate_runs
+        if r.pk not in protected_run_ids
+        and (party_by_run.get(r.pk) is None or party_by_run.get(r.pk) in retire_party_set)
     ]
-    sold_eligible_pks = [row['id'] for row in sold_rows_eligible]
-    sold_equip_qs = (
-        EquipmentInstance.objects.filter(pk__in=sold_eligible_pks)
-        if sold_eligible_pks else EquipmentInstance.objects.none()
-    )
 
-    facts_to_delete_qs = (
-        CombatFact.objects.filter(actor_id=actor, sequence__lt=boundary)
-        if boundary is not None else CombatFact.objects.none()
+    # Retiring reservations: completed/cancelled, sealed, older than recent_day, and no surviving linked runs/parties.
+    retire_reservation_ids: list[str] = []
+    for res in reservations:
+        spec = res.snapshot if isinstance(res.snapshot, dict) else {}
+        res_party = spec.get('party_id') or ''
+        res_runs = {
+            str(m.get('run_id')) for m in (spec.get('members') or {}).values()
+            if isinstance(m, dict) and m.get('run_id')
+        }
+        res_items = {
+            str(m.get('item_id')) for m in (spec.get('members') or {}).values()
+            if isinstance(m, dict) and m.get('item_id')
+        }
+        res_day = res.planning_day.day if res.planning_day_id else None
+        if (res.status in ('completed', 'cancelled')
+                and res_day is not None and res_day < recent_day and res_day in sealed
+                and not (res_items & interleaving_item_ids)
+                and (not res_party or res_party in retire_party_set or res_party not in party_by_id)
+                and not (res_runs & protected_run_ids)):
+            retire_reservation_ids.append(res.pk)
+
+    # Sold EquipmentInstance eligible for pruning per idle actor (only idle actors append tail checkpoints).
+    listed_equip = _listed_equipment_ids(owner)
+    kept_run_equip = _kept_equipment_refs(
+        Exploration.objects.filter(pk__in=protected_run_ids).values_list('snapshot', flat=True)
+    ) if protected_run_ids else set()
+
+    sold_pks_by_actor: dict[str, list[str]] = {}
+    sold_templates_by_actor: dict[str, set[str]] = {}
+    for profile in idle_profiles:
+        actor = profile.pk
+        protected_equip = set((profile.loadout or {}).values()) | listed_equip | kept_run_equip
+        # Only prune sold equipment when all surviving items have frozen `rules` so append_checkpoint succeeds.
+        all_items = list(
+            EquipmentInstance.objects.filter(owner_id=owner, actor_id=actor)
+            .values('id', 'template_id', 'sold', 'updated_at', 'rules')
+        )
+        candidates_eq = [
+            row for row in all_items
+            if row['sold'] and row['id'] not in protected_equip
+            and row['updated_at'] is not None and row['updated_at'] < recent_cutoff
+        ]
+        if not candidates_eq:
+            continue
+        eq_days = {local_time(row['updated_at']).date() for row in candidates_eq}
+        sealed_eq = sealed_days_for(owner, eq_days)
+        eligible_eq = [row for row in candidates_eq if local_time(row['updated_at']).date() in sealed_eq]
+        if not eligible_eq:
+            continue
+        eligible_ids = {row['id'] for row in eligible_eq}
+        surviving_have_rules = all(bool(row['rules']) for row in all_items if row['id'] not in eligible_ids)
+        if not surviving_have_rules:
+            continue
+        sold_pks_by_actor[actor] = [row['id'] for row in eligible_eq]
+        sold_templates_by_actor[actor] = {row['template_id'] for row in eligible_eq if row.get('template_id')}
+
+    return {
+        'owner': owner,
+        'eligible_profiles': eligible_profiles,
+        'idle_actor_ids': {p.pk for p in idle_profiles},
+        'busy_count': len(transient_busy),
+        'unsealed_skipped': unsealed_skipped,
+        'anchor_by_actor': anchor_by_actor,
+        'retire_run_ids': retire_run_ids,
+        'retire_party_ids': retire_party_ids,
+        'retire_listings': retire_listings,
+        'retire_reservation_ids': retire_reservation_ids,
+        'sold_pks_by_actor': sold_pks_by_actor,
+        'sold_templates_by_actor': sold_templates_by_actor,
+        'runs_by_id': runs_by_id,
+        'recent_day': recent_day,
+        'sealed': sealed,
+    }
+
+
+def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_battles: int,
+                          seal_cutoff_days: int, max_parties: int, market_retention_days: int,
+                          dry_run: bool, current_now) -> dict:
+    plan = _plan_owner_archive(
+        owner, profiles,
+        keep_battles=keep_battles,
+        seal_cutoff_days=seal_cutoff_days,
+        max_parties=max_parties,
+        market_retention_days=market_retention_days,
+        dry_run=dry_run,
+        current_now=current_now,
     )
-    encounters_to_delete_qs = (
-        CombatEncounter.objects.filter(actor_id=actor, exploration_id__in=retire_run_ids)
-        if retire_run_ids else CombatEncounter.objects.none()
-    )
-    solo_settlements_qs = (
-        CombatSoloSettlement.objects.filter(pk__in=retire_run_ids)
-        if retire_run_ids else CombatSoloSettlement.objects.none()
-    )
+    anchor_by_actor = plan['anchor_by_actor']
+    retire_run_ids = plan['retire_run_ids']
+    retire_party_ids = plan['retire_party_ids']
+    retire_listings = plan['retire_listings']
+    retire_reservation_ids = plan['retire_reservation_ids']
+    sold_pks_by_actor = plan['sold_pks_by_actor']
 
     if dry_run:
+        facts_count = 0
+        for actor, anchor in anchor_by_actor.items():
+            if anchor is not None:
+                facts_count += CombatFact.objects.filter(actor_id=actor, sequence__lt=anchor[0]).count()
         return {
+            'actors_checked': len(profiles),
             'runs_retired': len(retire_run_ids),
-            'facts_deleted': facts_to_delete_qs.count(),
-            'encounters_deleted': encounters_to_delete_qs.count(),
-            'sold_equipment_deleted': sold_equip_qs.count(),
-            'unsealed_skipped': unsealed_skipped,
+            'facts_deleted': facts_count,
+            'encounters_deleted': CombatEncounter.objects.filter(exploration_id__in=retire_run_ids).count() if retire_run_ids else 0,
+            'sold_equipment_deleted': sum(len(v) for v in sold_pks_by_actor.values()),
+            'parties_deleted': len(retire_party_ids),
+            'waves_deleted': AdventureWave.objects.filter(party_id__in=retire_party_ids).count() if retire_party_ids else 0,
+            'events_deleted': AdventureEvent.objects.filter(party_id__in=retire_party_ids).count() if retire_party_ids else 0,
+            'settlements_deleted': CombatPartySettlement.objects.filter(pk__in=retire_party_ids).count() if retire_party_ids else 0,
+            'market_listings_deleted': len(retire_listings),
+            'reservations_deleted': len(retire_reservation_ids),
+            'skipped_busy': plan['busy_count'],
+            'unsealed_skipped': plan['unsealed_skipped'],
         }
 
-    if not retire_run_ids and not facts_to_delete_qs.exists() and not sold_equip_qs.exists():
-        return {'unsealed_skipped': unsealed_skipped}
+    has_work = (
+        any(a is not None for a in anchor_by_actor.values())
+        or bool(retire_run_ids)
+        or bool(retire_party_ids)
+        or bool(retire_reservation_ids)
+        or bool(sold_pks_by_actor)
+    )
+    if not has_work:
+        return {
+            'actors_checked': len(profiles),
+            'skipped_busy': plan['busy_count'],
+            'unsealed_skipped': plan['unsealed_skipped'],
+        }
 
+    eligible_actor_ids = sorted(p.pk for p in plan['eligible_profiles'])
+    sold_actor_ids = sorted(sold_pks_by_actor.keys())
     with transaction.atomic():
-        locked_profile = CombatProfile.objects.select_for_update().get(pk=actor)
-        if (Exploration.objects.filter(actor_id=actor, status__in=OPEN).exists()
-                or AdventureMember.objects.filter(actor_id=actor, active=True).exists()):
-            return {'skipped_busy': 1}
+        locked_profiles = {
+            p.pk: p for p in CombatProfile.objects.select_for_update().filter(pk__in=eligible_actor_ids).order_by('pk')
+        }
+        locked_chains = {
+            c.pk: c for c in CombatIntegrity.objects.select_for_update().filter(pk__in=eligible_actor_ids).order_by('pk')
+        }
+        # Re-check transient states for eligible actors, and open states for actors having sold equipment pruned.
+        if (Exploration.objects.filter(owner_id=owner, actor_id__in=eligible_actor_ids, status__in=('preparing', 'settling')).exists()
+                or (sold_actor_ids and (
+                    Exploration.objects.filter(owner_id=owner, actor_id__in=sold_actor_ids, status__in=OPEN).exists()
+                    or AdventureMember.objects.filter(owner_id=owner, actor_id__in=sold_actor_ids, active=True).exists()
+                ))):
+            return {
+                'actors_checked': len(profiles),
+                'skipped_busy': plan['busy_count'] + len(eligible_actor_ids),
+                'unsealed_skipped': plan['unsealed_skipped'],
+            }
+
+        _validate_archive_snapshot()
 
         # 1. Persist discoveries BEFORE deleting any source rows.
-        enc_set, def_set = _extract_encounter_monsters(
-            encounters_to_delete_qs.values_list('monster', 'result').iterator(chunk_size=500)
-        )
-        def_set |= _extract_fact_kills(
-            facts_to_delete_qs.filter(kind='round').values_list('payload', flat=True).iterator(chunk_size=500)
-        )
-        retire_party_ids = {
-            str((r.snapshot or {}).get('party_id'))
-            for r in retire_runs
-            if isinstance(r.snapshot, dict) and (r.snapshot or {}).get('party_id')
-        }
-        if retire_party_ids:
-            settlement_kills = _extract_settlement_kills(
-                CombatPartySettlement.objects.filter(pk__in=retire_party_ids).values_list('content', flat=True),
-                actor_id=actor,
+        enc_by_actor: dict[str, set[str]] = {}
+        def_by_actor: dict[str, set[str]] = {}
+        if retire_run_ids:
+            for actor_id, monster, result in CombatEncounter.objects.filter(
+                exploration_id__in=retire_run_ids,
+            ).values_list('actor_id', 'monster', 'result').iterator(chunk_size=500):
+                e_set, d_set = _extract_encounter_monsters([(monster, result)])
+                if e_set:
+                    enc_by_actor.setdefault(actor_id, set()).update(e_set)
+                if d_set:
+                    def_by_actor.setdefault(actor_id, set()).update(d_set)
+
+        for actor, anchor in anchor_by_actor.items():
+            if anchor is None:
+                continue
+            fact_kills = _extract_fact_kills(
+                CombatFact.objects.filter(actor_id=actor, sequence__lt=anchor[0], kind='round')
+                .values_list('payload', flat=True).iterator(chunk_size=500)
             )
-            def_set |= settlement_kills.get(actor, set())
+            if fact_kills:
+                def_by_actor.setdefault(actor, set()).update(fact_kills)
 
-        sold_rows = list(sold_equip_qs.values('id', 'template_id', 'snapshot', 'bound'))
-        equip_templates = {row['template_id'] for row in sold_rows if row.get('template_id')}
-        # Preserve starter sword discovery normalization parity with queries.profile_view.
-        for row in sold_rows:
-            if row.get('template_id') == 'equip.training_sword':
-                equip_templates.add('equip.training_sword')
+        # Load retiring party/solo settlements (needed for both discoveries and archived personal_outcomes stock).
+        retiring_party_settlements = list(
+            CombatPartySettlement.objects.filter(pk__in=retire_party_ids).values_list('id', 'content')
+        ) if retire_party_ids else []
+        retiring_solo_settlements = list(
+            CombatSoloSettlement.objects.filter(pk__in=retire_run_ids).values_list('id', 'content')
+        ) if retire_run_ids else []
 
-        merge_profile_discoveries(
-            locked_profile,
-            encountered=enc_set,
-            defeated=def_set,
-            equipment=equip_templates,
-        )
+        if retiring_party_settlements:
+            settlement_kills = _extract_settlement_kills(c for _, c in retiring_party_settlements)
+            for aid, kills in settlement_kills.items():
+                def_by_actor.setdefault(aid, set()).update(kills)
 
-        # 2. Update CombatIntegrity archive prefix boundary & stock delta before deleting facts.
+        for aid, profile in locked_profiles.items():
+            eq_templates = set(plan['sold_templates_by_actor'].get(aid, set()))
+            if 'equip.training_sword' in eq_templates:
+                eq_templates.add('equip.training_sword')
+            merge_profile_discoveries(
+                profile,
+                encountered=enc_by_actor.get(aid, ()),
+                defeated=def_by_actor.get(aid, ()),
+                equipment=eq_templates,
+            )
+
+        # Collect virtual outcomes from retiring retention-compacted settlements so stock stays invariant.
+        retired_virtual_outcomes_by_actor: dict[str, list[dict]] = {}
+        for _, content in (*retiring_party_settlements, *retiring_solo_settlements):
+            if isinstance(content, dict) and 'archive' in content:
+                for outcome in personal_outcomes(content):
+                    retired_virtual_outcomes_by_actor.setdefault(outcome['actor_id'], []).append(outcome)
+
+        # 2. Update CombatIntegrity archive prefix boundary & archive_stock, then delete CombatFacts < anchor.
         facts_deleted = 0
-        chain = CombatIntegrity.objects.select_for_update().filter(pk=actor).first()
-        fact_pks = []
-        if boundary is not None:
-            first_kept = (
-                CombatFact.objects.filter(actor_id=actor, sequence__gte=boundary)
-                .order_by('sequence').only('id', 'sequence', 'previous_hash').first()
-            )
-            if first_kept is not None and facts_to_delete_qs.exists():
-                archive_seq = first_kept.sequence - 1
-                archive_dig = first_kept.previous_hash or ''
-                if chain is not None and archive_seq > 0 and archive_dig:
-                    stock = Counter(chain.archive_stock or {})
-                    stock_ok = True
-                    for fact_id, kind, payload in facts_to_delete_qs.order_by('sequence').values_list(
-                        'id', 'kind', 'payload',
-                    ).iterator(chunk_size=1000):
-                        fact_pks.append(fact_id)
-                        if stock_ok:
-                            try:
-                                stock_changes({'kind': kind, 'payload': payload}, stock)
-                            except (KeyError, TypeError, ValueError):
-                                stock_ok = False
-                    chain.archive_sequence = max(chain.archive_sequence, archive_seq)
-                    chain.archive_digest = archive_dig
+        touched_actors: set[str] = set()
+        for actor, anchor in sorted(anchor_by_actor.items()):
+            if anchor is None:
+                continue
+            anchor_seq, anchor_prev_hash, _ = anchor
+            chain = locked_chains.get(actor)
+            facts_qs = CombatFact.objects.filter(actor_id=actor, sequence__lt=anchor_seq)
+            fact_pks: list[str] = []
+            if chain is not None:
+                stock = Counter(chain.archive_stock or {})
+                stock_ok = True
+                for fact_id, kind, payload in facts_qs.order_by('sequence').values_list(
+                    'id', 'kind', 'payload',
+                ).iterator(chunk_size=1000):
+                    fact_pks.append(fact_id)
+                    if stock_ok:
+                        try:
+                            stock_changes({'kind': kind, 'payload': payload}, stock)
+                        except (KeyError, TypeError, ValueError):
+                            stock_ok = False
+                if stock_ok:
+                    for outcome in retired_virtual_outcomes_by_actor.get(actor, ()):
+                        try:
+                            stock_changes(outcome, stock)
+                        except (KeyError, TypeError, ValueError):
+                            stock_ok = False
+                if fact_pks:
+                    chain.archive_sequence = max(chain.archive_sequence, anchor_seq - 1)
+                    chain.archive_digest = anchor_prev_hash
                     if stock_ok:
                         chain.archive_stock = dict(sorted((k, v) for k, v in stock.items() if v))
                     else:
                         chain.archive_stock = _inventory_stock(actor, owner)
                     chain.save(update_fields=['archive_sequence', 'archive_digest', 'archive_stock'])
-                else:
-                    fact_pks = list(facts_to_delete_qs.values_list('id', flat=True))
-                facts_deleted = delete_with_sync_state(CombatFact, fact_pks)
+                    facts_deleted += delete_with_sync_state(CombatFact, fact_pks)
+                    touched_actors.add(actor)
 
-        # 3. Delete retired encounters, solo settlements, explorations, runtimes, sold equipment.
-        # Note: AdventureMember rows are retained until the whole AdventureParty retires so any
-        # teammate with a still-kept Exploration continues to see full party membership.
-        enc_pks = list(encounters_to_delete_qs.values_list('id', flat=True))
-        encounters_deleted = delete_with_sync_state(CombatEncounter, enc_pks)
+        if retire_listings:
+            market = archive_market_details(owner=owner, retention_days=market_retention_days,
+                                            listing_ids=retire_listings, now=current_now)
+            if market['listings_deleted'] != len(retire_listings):
+                raise SyncError('装备转移事实的挂牌无法一起归档')
 
-        solo_pks = list(solo_settlements_qs.values_list('id', flat=True))
-        delete_with_sync_state(CombatSoloSettlement, solo_pks)
+        # 3. Delete retired parties (events, waves, members, party days, coverage, settlements, party).
+        events_deleted = 0
+        waves_deleted = 0
+        settlements_deleted = 0
+        parties_deleted = 0
+        if retire_party_ids:
+            event_pks = list(AdventureEvent.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
+            wave_pks = list(AdventureWave.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
+            member_pks = list(AdventureMember.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
+            day_pks = list(CombatPartyDay.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
+            cov_pks = list(CombatPartyCoverage.objects.filter(pk__in=retire_party_ids).values_list('id', flat=True))
+            settle_pks = [pk for pk, _ in retiring_party_settlements]
 
-        runs_retired = delete_with_sync_state(Exploration, retire_run_ids)
+            events_deleted = delete_with_sync_state(AdventureEvent, event_pks)
+            waves_deleted = delete_with_sync_state(AdventureWave, wave_pks)
+            delete_with_sync_state(AdventureMember, member_pks)
+            delete_with_sync_state(CombatPartyDay, day_pks)
+            delete_with_sync_state(CombatPartyCoverage, cov_pks)
+            settlements_deleted = delete_with_sync_state(CombatPartySettlement, settle_pks)
+            parties_deleted = delete_with_sync_state(AdventureParty, retire_party_ids)
+            CombatRuntime.objects.filter(
+                pk__in=retire_party_ids, authorized=False, promotion_pending=False,
+            ).delete()
+
+        # 4. Delete retired encounters, solo settlements, explorations, and runtimes.
+        encounters_deleted = 0
+        runs_retired = 0
         if retire_run_ids:
+            for rid in retire_run_ids:
+                run = plan['runs_by_id'].get(rid)
+                if run:
+                    touched_actors.add(run.actor_id)
+            enc_pks = list(CombatEncounter.objects.filter(exploration_id__in=retire_run_ids).values_list('id', flat=True))
+            encounters_deleted = delete_with_sync_state(CombatEncounter, enc_pks)
+            solo_pks = [pk for pk, _ in retiring_solo_settlements]
+            delete_with_sync_state(CombatSoloSettlement, solo_pks)
+            runs_retired = delete_with_sync_state(Exploration, retire_run_ids)
             CombatRuntime.objects.filter(
                 pk__in=retire_run_ids, authorized=False, promotion_pending=False,
             ).delete()
 
-        sold_pks = [row['id'] for row in sold_rows]
-        sold_deleted = delete_with_sync_state(EquipmentInstance, sold_pks)
+        # 5. Delete retired reservations + their reservation LifeItems/LifeRevisions & empty aged planning days.
+        reservations_deleted = 0
+        if retire_reservation_ids:
+            res_item_ids: list[str] = []
+            for spec in AdventureReservation.objects.filter(pk__in=retire_reservation_ids).values_list('snapshot', flat=True):
+                if isinstance(spec, dict):
+                    for m in (spec.get('members') or {}).values():
+                        if isinstance(m, dict) and m.get('item_id'):
+                            res_item_ids.append(str(m['item_id']))
+            res_rev_ids = list(
+                LifeRevision.objects.filter(item_id__in=res_item_ids).values_list('id', flat=True)
+            ) if res_item_ids else []
+            delete_with_sync_state(LifeRevision, res_rev_ids)
+            delete_with_sync_state(LifeItem, res_item_ids)
+            reservations_deleted = delete_with_sync_state(AdventureReservation, retire_reservation_ids)
+            # Prune aged sealed planning days that have zero remaining reservations.
+            used_day_ids = set(
+                AdventureReservation.objects.filter(owner_id=owner).values_list('planning_day_id', flat=True)
+            )
+            empty_days = [
+                d_pk for d_pk, day in AdventurePlanningDay.objects.filter(
+                    owner_id=owner, day__lt=plan['recent_day'],
+                ).values_list('id', 'day')
+                if d_pk not in used_day_ids and day in plan['sealed']
+            ]
+            delete_with_sync_state(AdventurePlanningDay, empty_days)
+            checkpoint_life()
 
-        # 4. Recompute actor CombatIntegrity.frame so live combat writes remain consistent and fast.
-        if chain is not None:
+        # 6. Delete retired sold EquipmentInstance rows.
+        sold_deleted = 0
+        sold_touched_actors: set[str] = set()
+        for actor, eq_pks in sorted(sold_pks_by_actor.items()):
+            deleted = delete_with_sync_state(EquipmentInstance, eq_pks)
+            if deleted:
+                sold_deleted += deleted
+                touched_actors.add(actor)
+                sold_touched_actors.add(actor)
+
+        # 7. Recompute CombatIntegrity.frame and refresh tail checkpoint if sold equipment was pruned.
+        for actor in sorted(touched_actors):
+            chain = locked_chains.get(actor)
+            profile = locked_profiles.get(actor)
+            if chain is None:
+                continue
             chain.frame = frame_digest(actor)
             chain.save(update_fields=['frame'])
+            if actor in sold_touched_actors and profile is not None:
+                append_checkpoint(profile, force=True)
 
+        _validate_archive_snapshot()
         return {
+            'actors_checked': len(profiles),
             'runs_retired': runs_retired,
             'facts_deleted': facts_deleted,
             'encounters_deleted': encounters_deleted,
             'sold_equipment_deleted': sold_deleted,
-            'unsealed_skipped': unsealed_skipped,
-        }
-
-
-def _archive_retired_parties(*, owner: str | None = None, seal_cutoff_days: int,
-                             max_parties: int = 200, dry_run: bool = False, current_now) -> dict:
-    """Prune completed AdventureParty records whose members have all retired from Exploration."""
-    recent_day = local_time(current_now).date() - timedelta(days=max(1, int(seal_cutoff_days)))
-    recent_cutoff = storage_time(datetime.combine(recent_day, time.min, SHANGHAI))
-
-    qs = AdventureParty.objects.filter(status='completed', ends_at__lt=recent_cutoff)
-    if owner is not None:
-        qs = qs.filter(owner_id=owner)
-
-    # A party can be pruned once none of its AdventureMember rows remain (all retired with Exploration)
-    # OR none of its member exploration_ids exist in Exploration anymore.
-    live_member_party_ids = set(
-        AdventureMember.objects.filter(
-            exploration_id__in=Exploration.objects.values('pk'),
-        ).values_list('party_id', flat=True).distinct()
-    )
-    candidates = list(
-        qs.exclude(pk__in=live_member_party_ids).order_by('ends_at', 'pk')[:max_parties]
-    )
-    if not candidates:
-        return {'parties_deleted': 0, 'waves_deleted': 0, 'events_deleted': 0, 'settlements_deleted': 0}
-
-    # Check sealing gate per owner.
-    party_ids = [p.pk for p in candidates]
-    day_rows_by_party: dict[str, set] = {}
-    for pid, day in CombatPartyDay.objects.filter(party_id__in=party_ids).values_list('party_id', 'day'):
-        day_rows_by_party.setdefault(pid, set()).add(day)
-
-    by_owner_days: dict[str, set] = {}
-    party_days_map: dict[str, set] = {}
-    for p in candidates:
-        days = set(day_rows_by_party.get(p.pk, set()))
-        if p.created_at:
-            days.add(local_time(p.created_at).date())
-        if p.ends_at:
-            days.add(local_time(p.ends_at).date())
-        party_days_map[p.pk] = days
-        by_owner_days.setdefault(p.owner_id, set()).update(days)
-
-    sealed_by_owner = {
-        oid: sealed_days_for(oid, days) for oid, days in by_owner_days.items()
-    }
-    retire_party_ids = [
-        p.pk for p in candidates
-        if party_days_map[p.pk] and party_days_map[p.pk].issubset(sealed_by_owner.get(p.owner_id, set()))
-    ]
-    if not retire_party_ids:
-        return {'parties_deleted': 0, 'waves_deleted': 0, 'events_deleted': 0, 'settlements_deleted': 0}
-
-    if dry_run:
-        return {
-            'parties_deleted': len(retire_party_ids),
-            'waves_deleted': AdventureWave.objects.filter(party_id__in=retire_party_ids).count(),
-            'events_deleted': AdventureEvent.objects.filter(party_id__in=retire_party_ids).count(),
-            'settlements_deleted': CombatPartySettlement.objects.filter(pk__in=retire_party_ids).count(),
-        }
-
-    with transaction.atomic():
-        # Double-check no Exploration references these parties.
-        still_live = set(
-            AdventureMember.objects.filter(
-                party_id__in=retire_party_ids,
-                exploration_id__in=Exploration.objects.values('pk'),
-            ).values_list('party_id', flat=True).distinct()
-        )
-        retire_party_ids = [pid for pid in retire_party_ids if pid not in still_live]
-        if not retire_party_ids:
-            return {'parties_deleted': 0, 'waves_deleted': 0, 'events_deleted': 0, 'settlements_deleted': 0}
-
-        # Persist any last discovery records from settlements before deleting them.
-        kills_by_actor = _extract_settlement_kills(
-            CombatPartySettlement.objects.filter(pk__in=retire_party_ids).values_list('content', flat=True)
-        )
-        if kills_by_actor:
-            for profile in CombatProfile.objects.select_for_update().filter(pk__in=kills_by_actor.keys()):
-                merge_profile_discoveries(profile, defeated=kills_by_actor[profile.pk])
-
-        event_pks = list(AdventureEvent.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
-        wave_pks = list(AdventureWave.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
-        member_pks = list(AdventureMember.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
-        day_pks = list(CombatPartyDay.objects.filter(party_id__in=retire_party_ids).values_list('id', flat=True))
-        cov_pks = list(CombatPartyCoverage.objects.filter(pk__in=retire_party_ids).values_list('id', flat=True))
-        settle_pks = list(CombatPartySettlement.objects.filter(pk__in=retire_party_ids).values_list('id', flat=True))
-
-        events_deleted = delete_with_sync_state(AdventureEvent, event_pks)
-        waves_deleted = delete_with_sync_state(AdventureWave, wave_pks)
-        delete_with_sync_state(AdventureMember, member_pks)
-        delete_with_sync_state(CombatPartyDay, day_pks)
-        delete_with_sync_state(CombatPartyCoverage, cov_pks)
-        settlements_deleted = delete_with_sync_state(CombatPartySettlement, settle_pks)
-        parties_deleted = delete_with_sync_state(AdventureParty, retire_party_ids)
-        CombatRuntime.objects.filter(
-            pk__in=retire_party_ids, authorized=False, promotion_pending=False,
-        ).delete()
-
-        return {
             'parties_deleted': parties_deleted,
             'waves_deleted': waves_deleted,
             'events_deleted': events_deleted,
             'settlements_deleted': settlements_deleted,
+            'market_listings_deleted': len(retire_listings),
+            'reservations_deleted': reservations_deleted,
+            'skipped_busy': plan['busy_count'],
+            'unsealed_skipped': plan['unsealed_skipped'],
         }
 
 
-def _archive_combat_history(*, owner: str | None = None, keep_battles: int = DEFAULT_KEEP_BATTLES,
+def _archive_combat_history(*, owner: str | None = None, keep_battles: int = DEFAULT_COMBAT_KEEP_BATTLES,
                            seal_cutoff_days: int = DEFAULT_SEAL_CUTOFF_DAYS,
+                           market_retention_days: int = 14,
                            max_actors: int = 20, max_parties: int = 500,
                            dry_run: bool = False, now=None) -> dict:
     """Keep latest N completed battles per actor, persist discoveries, and deep-prune older combat rows."""
     current_now = now or timezone.now()
     keep_battles = max(1, int(keep_battles))
-    profiles_qs = CombatProfile.objects.order_by('pk')
+    profiles_qs = CombatProfile.objects.order_by('owner_id', 'pk')
     if owner is not None:
         profiles_qs = profiles_qs.filter(owner_id=owner)
     profiles = list(profiles_qs[:max_actors])
 
-    totals = Counter()
+    by_owner: dict[str, list[CombatProfile]] = {}
     for profile in profiles:
-        stats = _archive_single_actor(
-            profile,
+        by_owner.setdefault(profile.owner_id, []).append(profile)
+
+    totals = Counter()
+    for oid, owner_profiles in sorted(by_owner.items()):
+        stats = _archive_owner_combat(
+            oid, owner_profiles,
             keep_battles=keep_battles,
             seal_cutoff_days=seal_cutoff_days,
+            max_parties=max_parties,
+            market_retention_days=market_retention_days,
             dry_run=dry_run,
             current_now=current_now,
         )
         totals.update(stats)
 
-    party_stats = _archive_retired_parties(
-        owner=owner,
-        seal_cutoff_days=seal_cutoff_days,
-        max_parties=max_parties,
-        dry_run=dry_run,
-        current_now=current_now,
-    )
-    totals.update(party_stats)
-
     return {
-        'actors_checked': len(profiles),
+        'actors_checked': totals['actors_checked'],
         'runs_retired': totals['runs_retired'],
         'facts_deleted': totals['facts_deleted'],
         'encounters_deleted': totals['encounters_deleted'],
@@ -536,41 +888,29 @@ def _archive_combat_history(*, owner: str | None = None, keep_battles: int = DEF
         'waves_deleted': totals['waves_deleted'],
         'events_deleted': totals['events_deleted'],
         'settlements_deleted': totals['settlements_deleted'],
+        'market_listings_deleted': totals['market_listings_deleted'],
+        'reservations_deleted': totals['reservations_deleted'],
         'skipped_busy': totals['skipped_busy'],
         'unsealed_skipped': totals['unsealed_skipped'],
     }
 
 
 @guarded
-def archive_combat_history(*, owner: str | None = None, keep_battles: int = DEFAULT_KEEP_BATTLES,
+def archive_combat_history(*, owner: str | None = None, keep_battles: int = DEFAULT_COMBAT_KEEP_BATTLES,
                            seal_cutoff_days: int = DEFAULT_SEAL_CUTOFF_DAYS,
+                           market_retention_days: int = 14,
                            max_actors: int = 20, max_parties: int = 500,
                            dry_run: bool = False, now=None) -> dict:
-    options = dict(owner=owner, keep_battles=keep_battles, seal_cutoff_days=seal_cutoff_days,
-                   max_actors=max_actors, max_parties=max_parties, now=now or timezone.now())
-    preview = _archive_combat_history(**options, dry_run=True)
-    if dry_run:
-        return preview
-    if is_protected():
+    if not dry_run and is_protected():
         return {'archive_blocked': True, 'reason': 'backfill_protection'}
-    if not any(preview[key] for key in ('facts_deleted', 'runs_retired', 'sold_equipment_deleted', 'parties_deleted')):
-        # The write pass also enqueues the missing analytics days.
-        return _archive_combat_history(**options, dry_run=False)
-
-    from .archive import markers, require_reconciled_sources
-    from .retention_cleanup import _snapshot
-    from .sync import validate_source
-
+    options = dict(owner=owner, keep_battles=keep_battles, seal_cutoff_days=seal_cutoff_days,
+                   market_retention_days=market_retention_days,
+                   max_actors=max_actors, max_parties=max(0, max_parties), now=now or timezone.now())
+    if dry_run:
+        return _archive_combat_history(**options, dry_run=True)
     try:
         with transaction.atomic():
-            source = _snapshot()
-            validate_source(source)
-            result = _archive_combat_history(**options, dry_run=False)
-            projected = _snapshot()
-            validate_source(projected)
-            # Existing WebDAV bases may still contain the pre-archive source.
-            require_reconciled_sources([source], markers(projected))
-            return result
+            return _archive_combat_history(**options, dry_run=False)
     except SyncError as exc:
-        logger.warning('战斗深度归档未通过同步校验，已保留来源：%s', exc)
+        logger.warning('战斗深度归档校验失败，已回滚：%s', exc)
         return {'archive_blocked': True, 'reason': str(exc)}

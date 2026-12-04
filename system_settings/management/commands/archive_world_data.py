@@ -17,6 +17,7 @@ from system_settings.agent_world.combat.party_models import (
     AdventureWave,
 )
 from system_settings.agent_world.farm_models import FarmOperation
+from system_settings.agent_world.fishing.models import FishingEvent, FishingTrip
 from system_settings.agent_world.life_models import LifeItem, LifeRevision
 from system_settings.agent_world.maintenance.policy import load_policy
 from system_settings.agent_world.maintenance.runner import ALL_PHASES, run_maintenance_cycle
@@ -48,6 +49,8 @@ REPORT_MODELS = (
     ('WorldLedger', WorldLedger),
     ('AgentRunRecord', AgentRunRecord),
     ('FarmOperation', FarmOperation),
+    ('FishingTrip', FishingTrip),
+    ('FishingEvent', FishingEvent),
     ('AgentActivity', AgentActivity),
     ('MarketTick', MarketTick),
     ('MarketDispositionTask', MarketDispositionTask),
@@ -145,5 +148,5 @@ class Command(BaseCommand):
                     sign = '+' if delta > 0 else ''
                     self.stdout.write(f'  {name:<24} {b:>10} -> {a:>10} ({sign}{delta})')
             self.stdout.write(
-                '\n提示：归档完成后，可在低峰期对 PostgreSQL 执行 `VACUUM (ANALYZE);` 释放表膨胀空间并更新查询统计。'
+                '\n提示：普通 VACUUM 将多数空闲页留给 PostgreSQL 复用。请用归档前后的表与索引体积核对磁盘变化。'
             )

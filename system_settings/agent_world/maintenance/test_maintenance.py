@@ -120,8 +120,27 @@ class MaintenanceArchiveTests(TransactionTestCase):
         self.assertEqual(result['rows_folded'], 0)
         self.assertEqual(WorldLedger.objects.filter(pk__in=['investment:trade', 'foreign', 'shared']).count(), 3)
 
+    def test_farm_archive_keeps_prefix_and_orphan_charges_used_by_a_life_item(self):
+        farm = AgentFarm.objects.create(id=self.agent.pk, owner_id='maint-owner', actor_name=self.agent.name,
+                                        state={'operation_keys': ['old-farm-op']})
+        for pk in ('old-farm-op', 'orphan-farm-op'):
+            FarmOperation.objects.create(pk=pk, farm=farm, opportunity_id=pk, created_at=self.old_at,
+                                         operation={'kind': 'water'})
+            WorldLedger.objects.create(pk=f'farm:{pk}', agent_id=self.agent.pk, agent_name=self.agent.name,
+                                       kind='farm', amount=Decimal('-2'), created_at=self.old_at)
+        LifeItem.objects.create(pk='life-active', owner_id='maint-owner', actor_id=self.agent.pk,
+                                original_at=self.recent_at, scheduled_at=self.recent_at, activity='farm',
+                                budget=Decimal('10'), spent=Decimal('4'),
+                                context={'debit_keys': ['farm:old-farm-op', 'farm:orphan-farm-op']})
+
+        for dry_run in (True, False):
+            result = archive_farm_operations(owner='maint-owner', now=self.now, dry_run=dry_run)
+            self.assertEqual((result['farm_operations_deleted'], result['ledgers_folded']), (0, 0))
+        self.assertEqual(FarmOperation.objects.filter(farm=farm).count(), 2)
+        self.assertEqual(WorldLedger.objects.filter(pk__in=['farm:old-farm-op', 'farm:orphan-farm-op']).count(), 2)
+
     def test_market_farm_life_worldaction_runrecord_activity_and_local_cleanup(self):
-        # Market: old closed session+tx+listing vs active session+listing
+        # Market: old closed session+tx+coupled market:* ledger+listing vs active session+listing
         old_sess = MarketSession.objects.create(
             id='ms-old', owner_id='maint-owner', actor_id=self.agent.pk, actor_name=self.agent.name,
             status='closed', created_at=self.old_at, expires_at=self.old_at + timedelta(hours=1), ended_at=self.old_at,
@@ -129,6 +148,12 @@ class MaintenanceArchiveTests(TransactionTestCase):
         MarketTransaction.objects.create(
             id='mt-old', owner_id='maint-owner', session=old_sess, actor_id=self.agent.pk,
             actor_name=self.agent.name, operation={'kind': 'sell'}, result={}, created_at=self.old_at,
+        )
+        WorldLedger.objects.create(
+            id=f'market:mt-old:{self.agent.pk}', agent_id=self.agent.pk, agent_name=self.agent.name,
+            kind='market', amount=Decimal('18.50'),
+            snapshot={'owner_id': 'maint-owner', 'market_transaction_id': 'mt-old'},
+            created_at=self.old_at,
         )
         active_sess = MarketSession.objects.create(
             id='ms-act', owner_id='maint-owner', actor_id=self.agent.pk, actor_name=self.agent.name,
@@ -148,23 +173,82 @@ class MaintenanceArchiveTests(TransactionTestCase):
             item={}, initial_quantity=1, remaining_quantity=1, unit_price=Decimal('10'), status='active', created_at=self.old_at,
         )
 
+        bal_before_market = WorldLedger.objects.filter(agent_id=self.agent.pk).aggregate(t=Sum('amount'))['t']
         mres = archive_market_details(owner='maint-owner', retention_days=14, now=self.now)
         self.assertEqual(mres['transactions_deleted'], 1)
+        self.assertEqual(mres['ledgers_folded'], 1)
         self.assertEqual(mres['sessions_deleted'], 1)
         self.assertEqual(mres['listings_deleted'], 1)
         self.assertTrue(MarketSession.objects.filter(pk='ms-act').exists())
         self.assertTrue(MarketListing.objects.filter(pk='ml-act').exists())
+        self.assertFalse(WorldLedger.objects.filter(pk=f'market:mt-old:{self.agent.pk}').exists())
+        self.assertEqual(
+            WorldLedger.objects.filter(agent_id=self.agent.pk).aggregate(t=Sum('amount'))['t'],
+            bal_before_market,
+        )
 
-        # Farm: protect operation_keys referenced in AgentFarm.state
+        # Farm: prune aged terminal planting_plans + prefix-archive FarmOperation & farm:* ledgers while preserving
+        # validate_chain() and validate_bonus_chain() parity!
+        from ..farm_quality_sync import validate_chain
+        from ..farm_bonus import validate_bonus_chain
+        old_day_str = self.old_day.isoformat()
         farm = AgentFarm.objects.create(
             id=self.agent.pk, owner_id='maint-owner', actor_name=self.agent.name,
-            state={'operation_keys': ['fop-keep']},
+            state={
+                'crop_schema_version': 1,
+                'planting_experience': 30,
+                'yield_remainders': {'crop.wheat': '0.5'},
+                'yield_bonus_keys': ['fop-old'],
+                'operation_keys': ['fop-old', 'fop-active-plan'],
+                'plots': [],
+                'planting_plans': {
+                    'plan-expired': {'id': 'plan-expired', 'day': old_day_str, 'status': 'expired'},
+                    'plan-live': {'id': 'plan-live', 'day': self.now.date().isoformat(), 'status': 'active'},
+                },
+            },
         )
-        FarmOperation.objects.create(id='fop-old', farm=farm, opportunity_id='o1', created_at=self.old_at)
-        FarmOperation.objects.create(id='fop-keep', farm=farm, opportunity_id='o2', created_at=self.old_at)
+        FarmOperation.objects.create(
+            id='fop-old', farm=farm, opportunity_id='o1',
+            operation={'kind': 'harvest', 'targets': [1]},
+            result={
+                'amount': '-7.25',
+                'harvested': [],
+                'experience_before': 0, 'experience_gained': 30, 'experience_after': 30,
+                'production_bonus': [{'sku': 'crop.wheat', 'remainder_before': '0', 'remainder_after': '0.5'}],
+            },
+            created_at=self.old_at,
+        )
+        WorldLedger.objects.create(
+            id='farm:fop-old', agent_id=self.agent.pk, agent_name=self.agent.name,
+            kind='farm', amount=Decimal('-7.25'), snapshot={'farm_id': farm.pk}, created_at=self.old_at,
+        )
+        FarmOperation.objects.create(
+            id='fop-active-plan', farm=farm, opportunity_id='o2',
+            operation={'kind': 'water', 'targets': [1]},
+            result={'planting_plan_id': 'plan-live'}, created_at=self.old_at,
+        )
+        bal_before_farm = WorldLedger.objects.filter(agent_id=self.agent.pk).aggregate(t=Sum('amount'))['t']
         fres = archive_farm_operations(owner='maint-owner', retention_days=14, now=self.now)
         self.assertEqual(fres['farm_operations_deleted'], 1)
-        self.assertTrue(FarmOperation.objects.filter(pk='fop-keep').exists())
+        self.assertEqual(fres['planting_plans_pruned'], 1)
+        self.assertEqual(fres['ledgers_folded'], 1)
+        self.assertTrue(FarmOperation.objects.filter(pk='fop-active-plan').exists())
+        self.assertFalse(FarmOperation.objects.filter(pk='fop-old').exists())
+        farm.refresh_from_db()
+        self.assertEqual(farm.state['operation_keys'], ['fop-active-plan'])
+        self.assertEqual(farm.state['yield_bonus_keys'], [])
+        self.assertEqual(farm.state['archive_planting_experience'], 30)
+        self.assertEqual(farm.state['archive_yield_remainders'], {'crop.wheat': '0.5'})
+        self.assertNotIn('plan-expired', farm.state['planting_plans'])
+        self.assertIn('plan-live', farm.state['planting_plans'])
+        # Post-archive farm state strictly passes validate_chain and validate_bonus_chain!
+        remaining_ops = list(FarmOperation.objects.filter(farm=farm, pk__in=farm.state['operation_keys']))
+        validate_chain(farm, remaining_ops)
+        validate_bonus_chain(farm.state, remaining_ops)
+        self.assertEqual(
+            WorldLedger.objects.filter(agent_id=self.agent.pk).aggregate(t=Sum('amount'))['t'],
+            bal_before_farm,
+        )
 
         # Life: protect LifeInterleavingState.item; delete old completed LifeItem + LifeRevision + unused LifeCycle
         old_cycle = LifeCycle.objects.create(
@@ -207,12 +291,22 @@ class MaintenanceArchiveTests(TransactionTestCase):
             id='wa-photo', agent=self.agent, actor_id=self.agent.pk, status='success',
             snapshot={'photo': {'image_url': '/img.png'}}, effects_done=True, created_at=self.old_at,
         )
+        WorldAction.objects.create(
+            id='wa-cooking', agent=self.agent, actor_id=self.agent.pk, status='success',
+            snapshot={'cooking_energy': True}, effects_done=True, created_at=self.old_at,
+        )
+        WorldAction.objects.create(
+            id='wa-blacksmith', agent=self.agent, actor_id=self.agent.pk, status='success',
+            snapshot={'blacksmith_energy': True}, effects_done=True, created_at=self.old_at,
+        )
         before_stamina = resident_stamina([self.agent], self.now)[self.agent.pk]
         self.assertLess(before_stamina, Decimal('100'))
         wres = archive_world_actions(retention_days=7, now=self.now)
         self.assertEqual(wres['world_actions_deleted'], 1)
         self.assertTrue(WorldAction.objects.filter(pk='wa-recent').exists())
         self.assertTrue(WorldAction.objects.filter(pk='wa-photo').exists())
+        self.assertTrue(WorldAction.objects.filter(pk='wa-cooking').exists())
+        self.assertTrue(WorldAction.objects.filter(pk='wa-blacksmith').exists())
         self.assertEqual(resident_stamina([self.agent], self.now)[self.agent.pk], before_stamina)
 
         # AgentRunRecord: keep parent_record of retained record

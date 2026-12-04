@@ -1,13 +1,15 @@
 """只读查询；图鉴由捕获事实派生，不在 GET 中创建居民档案。"""
 from collections import Counter
 from .models import FishingProfile, FishingTrip, FishingEvent
+from .archive_projection import add_catch, archived_residents, point
 from .catalog import current
 from .rules import level_for
 from .service import inventory
 from ..life_time import local_time
 
 
-def summary(owner: str, actor: str, *, rules=None, profile=None, profile_loaded: bool = False, stock=None) -> dict:
+def summary(owner: str, actor: str, *, rules=None, profile=None, profile_loaded: bool = False,
+            stock=None, archive: dict | None = None) -> dict:
     if rules is None:
         rules = current(owner)
     if not profile_loaded:
@@ -16,13 +18,16 @@ def summary(owner: str, actor: str, *, rules=None, profile=None, profile_loaded:
     if stock is None:
         stock = inventory(owner, actor)
     recent = FishingEvent.objects.filter(trip__owner_id=owner, trip__actor_id=actor,
-        data__catch__isnull=False).order_by('-created_at')[:3]
+        data__catch__isnull=False).order_by('-created_at', '-pk')[:3]
+    recent_catches = [[point(event.created_at, event.pk), event.data['catch']['name']] for event in recent]
+    archive = archived_residents(owner).get(actor, {}) if archive is None else archive
+    recent_catches.extend(archive.get('recent', []))
     return {'level': level, 'experience': profile.experience if profile else 0,
             'progress': progress, 'needed': needed,
             'baits': [{'id': key, 'name': rules['baits'][key]['name'], 'quantity': count}
                       for key, count in stock.items() if key in rules['baits']],
             'spots': [{'id': key, **value} for key, value in rules['spots'].items() if value['required_level'] <= level],
-            'recent_catches': [event.data['catch']['name'] for event in recent]}
+            'recent_catches': [name for _, name in sorted(recent_catches, reverse=True)[:3]]}
 
 
 def discovery(owner: str, actor: str = '') -> dict:
@@ -32,13 +37,23 @@ def discovery(owner: str, actor: str = '') -> dict:
     if actor:
         rows = rows.filter(trip__actor_id=actor)
     result = {}
+    for actor_id, archive in archived_residents(owner).items():
+        if actor and actor != actor_id:
+            continue
+        for fish, entry in archive['discoveries'].items():
+            dest = result.setdefault(fish, {**entry, 'count': 0})
+            dest['count'] += entry['count']
+            if entry['first_event'] < dest['first_event']:
+                dest.update(first_event=entry['first_event'], first_caught_at=entry['first_caught_at'])
+            if (entry['max_weight'] > dest['max_weight'] or
+                    entry['max_weight'] == dest['max_weight'] and entry['record_event'] < dest['record_event']):
+                dest.update(max_weight=entry['max_weight'], record_event=entry['record_event'],
+                            record_actor=entry['record_actor'])
     for row in rows.order_by('created_at', 'id'):
-        catch = row.data['catch']
-        entry = result.setdefault(catch['fish_id'], {'count': 0, 'max_weight': 0,
-            'first_caught_at': catch['caught_at'], 'record_actor': row.trip.actor_name})
-        entry['count'] += 1
-        if catch['weight'] > entry['max_weight']:
-            entry.update(max_weight=catch['weight'], record_actor=row.trip.actor_name)
+        add_catch(result, row.data['catch'], row.trip.actor_name, row.created_at, row.pk)
+    for entry in result.values():
+        entry.pop('first_event')
+        entry.pop('record_event')
     return result
 
 

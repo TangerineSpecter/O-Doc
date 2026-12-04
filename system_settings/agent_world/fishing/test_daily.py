@@ -35,6 +35,77 @@ class FishingDailyTests(TestCase):
         trip.refresh_from_db()
         return trip
 
+    def test_archives_old_trip_and_preserves_statistics_inventory_discovery_and_sync(self):
+        from types import SimpleNamespace
+        from system_settings.models import SyncEntityState, WorldAction
+        from utils.sync_manager import SyncManager
+        from ..analytics.day_projection import project_day
+        from ..maintenance.detail_archive import archive_world_actions
+        from ..maintenance.runner import run_maintenance_cycle
+        from .archive import archive_fishing_history
+        from .archive_merge import reconcile_archives
+        from .models import FishingTrip
+        from .queries import discovery
+        from .sync import database_data
+
+        old = self.finished_trip()
+        latest = self.prepared(key='next-fishing-plan')
+        with patch('django.utils.timezone.now', return_value=fishing_tests.NOW + timedelta(minutes=30)):
+            finish(latest.pk, '返回')
+        original_discovery = discovery('admin', self.agent.pk)
+        residents = {self.agent.pk: {'id': self.agent.pk, 'name': self.agent.name}}
+        start = storage_time(local_time(fishing_tests.NOW).replace(hour=0, minute=0, second=0, microsecond=0))
+        before_stats = load_fishing_statistics('admin', start, start + timedelta(days=1), residents)
+        def behavior_counts():
+            day = project_day(SimpleNamespace(user=self.user), 'admin', start.date(), include_daily=True)
+            return [row for row in day['events'] if row[1] == 'fishing']
+        before_behaviors = behavior_counts()
+        manager = SyncManager()
+        source = manager.build_snapshot_data()
+        revisions = manager._build_revision_manifest(source)
+        count = FishingEvent.objects.filter(trip=old).count()
+        self.assertEqual(archive_fishing_history(dry_run=True)['events_deleted'], count)
+        self.assertEqual(FishingEvent.objects.filter(trip=old).count(), count)
+        result = run_maintenance_cycle(phases=('fishing',))['fishing']
+        self.assertEqual(archive_fishing_history()['trips_archived'], 0)
+        self.assertEqual((result['trips_archived'], result['events_deleted']), (1, count))
+        self.assertFalse(FishingTrip.objects.filter(pk=old.pk).exists())
+        self.assertTrue(FishingEvent.objects.filter(trip=latest).exists())
+        self.assertFalse(SyncEntityState.objects.filter(model_label='system_settings.fishingtrip', object_pk=old.pk).exists())
+        self.assertEqual(discovery('admin', self.agent.pk), original_discovery)
+        self.assertEqual(load_fishing_statistics('admin', start, start + timedelta(days=1), residents), before_stats)
+        self.assertEqual(behavior_counts(), before_behaviors)
+        validate_source(database_data())
+        compacted = manager.build_snapshot_data()
+        self.assertEqual(metadata(compacted)['fishing_schema_version'], 3)
+        old_snapshot = {'data': source, 'revisions': revisions, 'meta': metadata(source)}
+        compacted_revisions = manager._build_revision_manifest(compacted)
+        _, _, _, remote = reconcile_archives(old_snapshot, compacted, compacted_revisions, old_snapshot)
+        self.assertFalse(any(row['model'] == 'system_settings.fishingtrip' and row['pk'] == old.pk for row in remote['data']))
+        validate_source(remote['data'], remote['meta'])
+        result, _, _ = manager.merge_v2_data(old_snapshot, compacted, compacted_revisions, old_snapshot)
+        self.assertFalse(any(row['model'] == 'system_settings.fishingtrip' and row['pk'] == old.pk for row in result))
+        validate_source(result, metadata(result))
+        info = manager.build_snapshot_meta(data_list=result)
+        with tempfile.TemporaryDirectory(prefix='odoc-fishing-archive-media-') as media, self.settings(MEDIA_ROOT=media):
+            for _ in range(2):
+                manager.apply_snapshot_data(copy.deepcopy(result), info, full_overwrite=True)
+                validate_source(database_data())
+                self.assertEqual(discovery('admin', self.agent.pk), original_discovery)
+                self.assertEqual(load_fishing_statistics('admin', start, start + timedelta(days=1), residents), before_stats)
+
+        changed = copy.deepcopy(old_snapshot)
+        return_event = next(row for row in changed['data'] if row['model'] == 'system_settings.fishingevent'
+                            and row['fields']['trip'] == old.pk and row['fields']['kind'] == 'return')
+        return_event['fields']['data']['reason'] = '另一台设备的结算'
+        with self.assertRaisesMessage(SyncError, '历史分叉'):
+            reconcile_archives(old_snapshot, compacted, compacted_revisions, changed)
+        old_charges = WorldAction.objects.filter(result__fishing_trip_id=old.pk)
+        self.assertTrue(old_charges.exists())
+        archive_world_actions(now=old_charges.latest('created_at').created_at + timedelta(days=20))
+        self.assertFalse(old_charges.exists())
+        validate_source(database_data())
+
     def test_backfill_is_protected_idempotent_and_matches_raw_statistics(self):
         trip = self.finished_trip()
         before = FishingEvent.objects.count()

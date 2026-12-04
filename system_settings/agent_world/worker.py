@@ -164,8 +164,8 @@ def _archive_loop() -> None:
         close_old_connections()
         try:
             if archive_enabled():
-                summary = run_maintenance_cycle(batch_size=5000, token_max_days=3)
-                logger.debug('后台数据归档维护完成: %s', summary)
+                summary = run_maintenance_cycle(batch_size=10000, token_max_days=5)
+                logger.info('后台数据归档维护完成: %s', summary)
         except (OperationalError, ProgrammingError):
             logger.debug('归档维护暂不可用，将重试', exc_info=True)
         except Exception:

@@ -491,7 +491,9 @@ class FishingTests(TestCase):
         trip=self.prepared();checkpoint_all();data=database_data();other=copy.deepcopy(data)
         row=next(r for r in other if r['model']=='system_settings.fishingevent');row['fields']['data']={'key':'spot','value':'river'}
         with self.assertRaises(SyncError):validate_conflicts(data,other)
-        with self.assertRaises(SyncError):validate_source(data,{'fishing_schema_version':3})
+        from .archive_projection import ARCHIVE_SCHEMA_VERSION
+        with self.assertRaises(SyncError):
+            validate_source(data, {'fishing_schema_version': ARCHIVE_SCHEMA_VERSION + 1})
         refresh_merged(data,{})
 
     def test_overview_permissions_owner_isolation_and_pagination(self):

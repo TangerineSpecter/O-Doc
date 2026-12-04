@@ -1,4 +1,5 @@
 """Read-only fishing activity, using each fact's occurrence time within the window."""
+from ..fishing.archive_projection import archived_days
 from ..fishing.daily import statistics_values
 from ..fishing.models import FishingTrip, FishingEvent
 
@@ -16,6 +17,10 @@ def load_fishing_statistics(owner, start, end, residents, *, include_daily=False
                    'escaped': 0, 'empty': 0, 'junk': 0, 'experience': 0,
                    'ordinaryCatches': 0, 'ordinaryCatchRate': None}
             for actor, resident in residents.items()}
+    for actor, _, counts in archived_days(owner, start, end):
+        if actor in rows:
+            for key, count in counts.items():
+                rows[actor][key] += count
     trips = FishingTrip.objects.filter(owner_id=owner, actor_id__in=rows, ended_at__isnull=False)
     for actor in trips.filter(departed_at__gte=start, departed_at__lt=end).values_list('actor_id', flat=True):
         rows[actor]['trips'] += 1

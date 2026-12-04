@@ -29,6 +29,50 @@ class RetentionCleanupTests(TestCase):
     finished_party = test_retention_settlement.PartySettlementArchiveTests.finished_party
     finished_solo = test_solo_settlement.SoloSettlementTests.finished_solo
 
+    def test_second_battle_creates_a_checkpoint_that_can_archive_the_first_battle(self):
+        from . import explorations
+        from .deep_archive import archive_combat_history
+
+        previous, _ = self.finished_solo()
+        with patch.dict('os.environ', {PROTECTION_ENV: '0', 'ODOC_ARCHIVE_ENABLED': '1'}):
+            new_run = explorations.request('admin', self.agents[0], 'next-battle', {},
+                                           now=self.now + timedelta(minutes=2))
+            explorations.request('admin', self.agents[0], 'next-battle', {},
+                                 now=self.now + timedelta(minutes=2))
+            with patch('system_settings.agent_world.combat.party_sessions.modern', return_value=False):
+                explorations.depart(new_run.pk, self.plan, now=self.now + timedelta(minutes=2))
+            explorations.finish(new_run.pk, now=self.now + timedelta(minutes=3))
+        terminal = CombatFact.objects.get(exploration_id=previous.pk, kind='terminal')
+        request = CombatFact.objects.get(exploration_id=new_run.pk, kind='request')
+        checkpoint = CombatFact.objects.get(actor_id=previous.actor_id, kind='checkpoint',
+                                           sequence__gt=terminal.sequence)
+        self.assertEqual(checkpoint.sequence + 1, request.sequence)
+        data = self.data()
+        self.assertTrue(validate_source(data, metadata(data)))
+        with patch.dict('os.environ', {PROTECTION_ENV: '0'}), \
+             patch('system_settings.agent_world.combat.deep_archive.sealed_days_for', side_effect=lambda _, days: days):
+            result = archive_combat_history(owner='admin', now=self.now + timedelta(days=8))
+        self.assertNotIn('archive_blocked', result)
+        self.assertEqual(result['runs_retired'], 1)
+        self.assertFalse(Exploration.objects.filter(pk=previous.pk).exists())
+        self.assertTrue(Exploration.objects.filter(pk=new_run.pk).exists())
+        projected = self.data()
+        self.assertTrue(validate_source(projected, metadata(projected)))
+        self.assertEqual([row for row in projected if row['model'] == 'system_settings.agentinventoryitem'],
+                         [row for row in data if row['model'] == 'system_settings.agentinventoryitem'])
+
+    def test_latest_count_keeps_shared_report_when_one_member_still_needs_it(self):
+        party, _ = self.finished_party()
+        self.now += timedelta(minutes=2)
+        solo, _ = self.finished_solo()
+        with patch.dict('os.environ', {PROTECTION_ENV: '0'}):
+            self.assertEqual(automatic_batch(max_seconds=60)['settlement_created'], 1)
+            self.assertEqual(solo_batch(max_seconds=60)['created'], 1)
+            result = cleanup_batch(now=self.now + timedelta(days=8), keep_battles=1)
+        self.assertEqual(result['cleaned'], 0)
+        self.assertTrue(AdventureEvent.objects.filter(kind='round', party_id=party.pk).exists())
+        self.assertTrue(CombatFact.objects.filter(kind='round', exploration_id=solo.pk).exists())
+
     def test_all_finished_sources_must_be_covered_before_any_old_rounds_are_removed(self):
         party, _ = self.finished_party()
         original_now, original_actor = self.now, self.agents[0]

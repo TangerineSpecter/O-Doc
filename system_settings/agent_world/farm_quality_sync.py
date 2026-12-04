@@ -32,7 +32,10 @@ def validate_crop(crop: dict) -> None:
 def validate_chain(farm, operations: list) -> None:
     from utils.sync_manager import SyncError
     try:
-        experience = 0
+        archived_xp = farm.state.get('archive_planting_experience', 0)
+        if type(archived_xp) is not int or archived_xp < 0:
+            raise ValueError('归档种植经验基线无效')
+        experience = archived_xp
         cycles, fertilizers, seen = {}, {}, set()
         if farm.state.get('crop_schema_version') == 1 and (type(farm.state.get('planting_experience')) is not int or farm.state['planting_experience'] < 0):
             raise ValueError('种植经验缺失或无效')

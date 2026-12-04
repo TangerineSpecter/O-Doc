@@ -132,6 +132,8 @@ def request(owner, agent, key, constraints, *, life_item=None, now=None):
     if attributes.promotion_options(catalog,profile.progression):
         raise ValueError('达到转职等级，等待 Agent 完成转职后才能继续探索')
     profile.save()
+    from .archive import checkpoint_before_battle
+    checkpoint_before_battle(profile)
     row = Exploration.objects.create(pk=key,owner_id=owner,actor_id=agent.pk,actor_name=agent.name,catalog_id=catalog.version,
         life_item_id=life_item.pk if life_item else '',duration_seconds=duration,snapshot={'constraints':{k:v for k,v in constraints.items() if k in ('dungeon_id','duration_seconds','style_id')},'requested_constraints':requested,'origin':uuid.uuid4().hex,'target_party_id':party_id,'adventure_mode':constraints.get('adventure_mode', 'solo' if requested and not party_id else None),'join_only':join_only})
     CombatRuntime.objects.update_or_create(pk=key,defaults={'owner_id':owner,'authorized':True,'requests':{'origin':row.snapshot['origin']}})

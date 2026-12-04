@@ -170,9 +170,14 @@ def _validate_operation(identity: str, operation: dict, rows: dict) -> None:
             or normalize_datetime_fraction(energy['consumed_at']) != normalize_datetime_fraction(operation['created_at'])):
         fail('单件体力消费事实缺失或不一致')
     fact = rows.get(('system_settings.combatfact', 'blacksmith:' + identity))
-    if not fact or fact['kind'] != 'forge':
-        fail('装备缺少锻造来源事实')
-    validate_equipment_fact(rows, fact)
+    if fact:
+        if fact['kind'] != 'forge':
+            fail('装备缺少锻造来源事实')
+        validate_equipment_fact(rows, fact)
+    else:
+        chain = rows.get(('system_settings.combatintegrity', operation['actor_id']))
+        if not chain or not int(chain.get('archive_sequence') or 0):
+            fail('装备缺少锻造来源事实')
 
 
 def _validate_decisions(state: dict) -> None:
@@ -449,11 +454,12 @@ def validate_source(data: list[dict], meta: dict | None = None) -> None:
 def reconcile() -> None:
     """Restoring progress never calls a model or grants a device an execution lease."""
     data = database_data()
-    from .combat.models import CombatFact
+    from .combat.models import CombatFact, CombatIntegrity
     from .life_models import LifeItem
     import json
     from django.core import serializers
     data += json.loads(serializers.serialize('json', CombatFact.objects.filter(kind='forge')))
+    data += json.loads(serializers.serialize('json', CombatIntegrity.objects.all()))
     data += json.loads(serializers.serialize('json', LifeItem.objects.filter(activity='blacksmith')))
     validate_source(data)
     from .blacksmith_authorization import reset_authorizations

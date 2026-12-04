@@ -2,9 +2,12 @@
 import logging
 from django.utils import timezone
 
+from system_settings.token_usage import details as token_details
 from system_settings.token_usage.archive import archive_token_usage_batch
+from utils.sync_policy import SyncError
 from ..analytics.archive import seal_eligible_days
 from ..combat.deep_archive import archive_combat_history
+from ..fishing.archive import archive_fishing_history
 from .detail_archive import (
     archive_farm_operations,
     archive_life_details,
@@ -20,7 +23,7 @@ from .sync_state_prune import prune_sync_entity_states
 
 logger = logging.getLogger(__name__)
 
-ALL_PHASES = ('seal', 'token', 'combat', 'ledger', 'details', 'local', 'sync-state')
+ALL_PHASES = ('seal', 'token', 'combat', 'fishing', 'ledger', 'details', 'local', 'sync-state')
 
 
 def run_maintenance_cycle(*, phases: tuple[str, ...] | list[str] | None = None,
@@ -54,15 +57,45 @@ def run_maintenance_cycle(*, phases: tuple[str, ...] | list[str] | None = None,
             now=current_now,
         )
 
+    farm_result = None
+    life_result = None
+    if 'details' in selected:
+        # Prune aged planting_plans/FarmOperations and terminal LifeItems first so stale plan/debit_keys
+        # unlock old MarketTransactions, MarketSessions, WorldActions, and WorldLedgers in the same cycle.
+        farm_result = archive_farm_operations(
+            owner=owner, retention_days=cfg.world_detail_days,
+            max_rows=batch_size, dry_run=dry_run, now=current_now,
+        )
+        life_result = archive_life_details(
+            owner=owner, retention_days=cfg.world_detail_days,
+            max_rows=batch_size, dry_run=dry_run, now=current_now,
+        )
+
     if 'combat' in selected:
         results['combat'] = archive_combat_history(
             owner=owner,
             keep_battles=cfg.combat_keep_battles,
             seal_cutoff_days=cfg.seal_cutoff_days,
             max_actors=100,
-            max_parties=max(200, min(2000, batch_size)),
+            max_parties=max(1000, min(5000, batch_size)),
+            market_retention_days=cfg.world_detail_days,
             dry_run=dry_run,
             now=current_now,
+        )
+
+    if 'fishing' in selected:
+        try:
+            results['fishing'] = archive_fishing_history(owner=owner, max_trips=min(100, batch_size), dry_run=dry_run)
+        except (SyncError, ValueError) as exc:
+            logger.warning('钓鱼归档校验失败，已保留明细：%s', exc)
+            results['fishing'] = {'archive_blocked': True, 'reason': str(exc)}
+
+    market_result = None
+    if 'details' in selected:
+        # Run market pruning after combat so retired combat facts unlock aged closed equipment listings/trades.
+        market_result = archive_market_details(
+            owner=owner, retention_days=cfg.world_detail_days,
+            max_rows=batch_size, dry_run=dry_run, now=current_now,
         )
 
     if 'ledger' in selected:
@@ -75,18 +108,9 @@ def run_maintenance_cycle(*, phases: tuple[str, ...] | list[str] | None = None,
 
     if 'details' in selected:
         results['details'] = {
-            'market': archive_market_details(
-                owner=owner, retention_days=cfg.world_detail_days,
-                max_rows=batch_size, dry_run=dry_run, now=current_now,
-            ),
-            'farm': archive_farm_operations(
-                owner=owner, retention_days=cfg.world_detail_days,
-                max_rows=batch_size, dry_run=dry_run, now=current_now,
-            ),
-            'life': archive_life_details(
-                owner=owner, retention_days=cfg.world_detail_days,
-                max_rows=batch_size, dry_run=dry_run, now=current_now,
-            ),
+            'farm': farm_result,
+            'life': life_result,
+            'market': market_result,
             'world_action': archive_world_actions(
                 owner=owner, retention_days=cfg.world_action_days,
                 max_rows=batch_size, dry_run=dry_run, now=current_now,
@@ -108,6 +132,8 @@ def run_maintenance_cycle(*, phases: tuple[str, ...] | list[str] | None = None,
             dry_run=dry_run,
             now=current_now,
         )
+        if not dry_run:
+            token_details.maintain()
 
     if 'sync-state' in selected and owner is None:
         results['sync-state'] = prune_sync_entity_states(

@@ -4,8 +4,9 @@ import json
 from django.apps import apps
 from django.core import serializers
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, F, OuterRef, Q, Window
 from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 
 from system_settings.models import SyncEntityState
@@ -38,22 +39,38 @@ SOURCE_MODELS = frozenset('''agent combatcatalog combatconfig combatprofile comb
     alchemyoperation blacksmithoperation tournamentreward worldaction'''.split())
 
 
-def _candidates(cutoff, limit):
+def _recent_completed_runs(keep_battles):
+    party_runs = AdventureMember.objects.values('exploration_id')
+    return (Exploration.objects.filter(ended_at__isnull=False)
+            .filter(Q(pk__in=party_runs) | Q(pk__in=legacy_runs().values('pk')))
+            .annotate(retention_rank=Window(
+                expression=RowNumber(), partition_by=[F('owner_id'), F('actor_id')],
+                order_by=[F('ended_at').desc(), F('created_at').desc(), F('pk').desc()],
+            ))
+            .filter(retention_rank__lte=keep_battles)
+            .values_list('pk', flat=True))
+
+
+def _candidates(cutoff, limit, *, keep_battles=0):
     available = CombatPartySettlement.objects.exclude(content__has_key='archive').values('pk')
     members = AdventureMember.objects.filter(party_id=OuterRef('pk'))
     late_members = members.filter(Q(active=True) | Q(left_at__isnull=True) | Q(left_at__gt=cutoff))
     late_runs = (Exploration.objects.alias(retention_party_id=KeyTextTransform('party_id', 'snapshot'))
                  .filter(retention_party_id=OuterRef('pk'))
                  .filter(Q(ended_at__isnull=True) | Q(ended_at__gt=cutoff)))
-    parties = list(AdventureParty.objects.filter(status='completed', pk__in=available)
+    party_candidates = (AdventureParty.objects.filter(status='completed', pk__in=available)
                    .alias(has_members=Exists(members), late_members=Exists(late_members),
                           late_runs=Exists(late_runs))
-                   .filter(has_members=True, late_members=False, late_runs=False)
-                   .order_by('pk').values_list('pk', flat=True)[:limit])
-    remaining = max(0, limit - len(parties))
+                   .filter(has_members=True, late_members=False, late_runs=False))
     solo_markers = CombatSoloSettlement.objects.exclude(content__has_key='archive').values('pk')
-    solos = list(legacy_runs().filter(pk__in=solo_markers, ended_at__isnull=False, ended_at__lte=cutoff)
-                 .order_by('pk').values_list('pk', flat=True)[:remaining])
+    solo_candidates = legacy_runs().filter(pk__in=solo_markers, ended_at__isnull=False, ended_at__lte=cutoff)
+    if keep_battles:
+        recent_runs = list(_recent_completed_runs(keep_battles))
+        kept_parties = AdventureMember.objects.filter(exploration_id__in=recent_runs).values('party_id')
+        party_candidates = party_candidates.exclude(pk__in=kept_parties)
+        solo_candidates = solo_candidates.exclude(pk__in=recent_runs)
+    parties = list(party_candidates.order_by('pk').values_list('pk', flat=True)[:limit])
+    solos = list(solo_candidates.order_by('pk').values_list('pk', flat=True)[:max(0, limit - len(parties))])
     return parties, solos
 
 
@@ -81,7 +98,7 @@ def _delete_rows(model, ids):
 
 @guarded
 @transaction.atomic
-def cleanup_batch(*, now=None, limit=DEFAULT_BATCH_SIZE):
+def cleanup_batch(*, now=None, limit=DEFAULT_BATCH_SIZE, keep_battles=0):
     """Clean covered battles after both full snapshots pass validation.
 
     The local business/sync gate and one transaction cover the global check,
@@ -94,7 +111,7 @@ def cleanup_batch(*, now=None, limit=DEFAULT_BATCH_SIZE):
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('战斗回合清理批量无效')
     _, cutoff = retention_window(now or timezone.now())
-    parties, solos = _candidates(cutoff, limit)
+    parties, solos = _candidates(cutoff, limit, keep_battles=keep_battles)
     if not parties and not solos:
         return {'cleaned': 0, 'round_facts': 0, 'round_events': 0, 'has_more': False, 'blocked': False}
     backlog = inspect_statistics_backlog()
@@ -132,6 +149,6 @@ def cleanup_batch(*, now=None, limit=DEFAULT_BATCH_SIZE):
             chain.save(update_fields=['frame'])
     _delete_rows(CombatFact, removed[FACT])
     _delete_rows(AdventureEvent, removed[EVENT])
-    more_parties, more_solos = _candidates(cutoff, 1)
+    more_parties, more_solos = _candidates(cutoff, 1, keep_battles=keep_battles)
     return {'cleaned': len(parties) + len(solos), 'round_facts': len(removed[FACT]),
             'round_events': len(removed[EVENT]), 'has_more': bool(more_parties or more_solos), 'blocked': False}

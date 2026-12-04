@@ -65,6 +65,7 @@ def _run_loop(stop):
     cursor = ''
     solo_cursor = ''
     rebuild_cursor = ''
+    retry_rebuild_after_progress = False
     next_cycle_at = time.monotonic() + INTERVAL_SECONDS
     next_rebuild_at = 0.0
     while not stop.is_set():
@@ -80,6 +81,7 @@ def _run_loop(stop):
             cursor = ''
             solo_cursor = ''
             rebuild_cursor = ''
+            retry_rebuild_after_progress = False
             stop.wait(INTERVAL_SECONDS)
             continue
         close_old_connections()
@@ -102,14 +104,15 @@ def _run_loop(stop):
             if not more:
                 from .retention_cleanup import cleanup_batch
                 from .retention_policy import InvalidRetentionWindow
-                from ..maintenance.policy import archive_enabled
+                from ..maintenance.policy import load_policy
+                policy = load_policy()
                 try:
-                    cleaned = cleanup_batch()
+                    cleaned = cleanup_batch(keep_battles=policy.combat_keep_battles)
                 except InvalidRetentionWindow as exc:
                     logger.warning('%s', exc)
                     cleaned = None
                 except ValueError as exc:
-                    if archive_enabled():
+                    if policy.enabled:
                         logger.debug('深度归档启用后跳过旧回合清理校验：%s', exc)
                         cleaned = None
                     else:
@@ -120,7 +123,10 @@ def _run_loop(stop):
                     logger.info('已校验并压缩 %s 场旧战斗，清理个人回合 %s 条、共同回合 %s 条',
                                 cleaned['cleaned'], cleaned['round_facts'], cleaned['round_events'])
                 more = bool(cleaned and cleaned['has_more'])
-                if not more and (not cleaned or not cleaned['cleaned']) and (rebuild_cursor or now >= next_rebuild_at):
+                completed_rebuild = retry_rebuild_after_progress
+                retry_rebuild_after_progress = False
+                if (not more and (not cleaned or not cleaned['cleaned'])
+                        and (rebuild_cursor or completed_rebuild or now >= next_rebuild_at)):
                     from .archived_daily_rebuild import automatic_batch as rebuild_batch
                     rebuilt = rebuild_batch(after=rebuild_cursor)
                     for item in rebuilt['failures']:
@@ -130,7 +136,8 @@ def _run_loop(stop):
                     rebuild_cursor = rebuilt['next_after'] if rebuilt['has_more'] else ''
                     if not rebuild_cursor:
                         next_rebuild_at = time.monotonic() + REBUILD_INTERVAL_SECONDS
-                    more = rebuilt['has_more'] or bool(rebuilt['rebuilt'])
+                    retry_rebuild_after_progress = bool(rebuilt['rebuilt'])
+                    more = rebuilt['has_more'] or retry_rebuild_after_progress
             delay = PAGE_PAUSE_SECONDS if more else INTERVAL_SECONDS
         except Exception:
             logger.exception('后台战斗统计失败，将自动重试')

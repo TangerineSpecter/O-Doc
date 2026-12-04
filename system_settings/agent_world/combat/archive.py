@@ -45,15 +45,15 @@ def _inventory_stock(actor: str, owner: str) -> dict:
     return dict(sorted((key, value) for key, value in balance.items() if value))
 
 
-def append_checkpoint(profile) -> object | None:
-    """在链尾追加一个检查点；已有尾部检查点时保持幂等。"""
+def append_checkpoint(profile, *, force: bool = False) -> object | None:
+    """在链尾追加一个检查点；已有尾部检查点时默认幂等，force=True 可在归档清理后重建最新基线。"""
     from .models import CombatFact, CombatIntegrity, EquipmentInstance
     from .facts import append
     from .store import digest
 
     chain = CombatIntegrity.objects.select_for_update().filter(pk=profile.pk).first()
     last = CombatFact.objects.filter(actor_id=profile.pk).order_by('-sequence').first()
-    if chain is None or last is None or last.kind == 'checkpoint':
+    if chain is None or last is None or (last.kind == 'checkpoint' and not force):
         return None
     equipment = {}
     for item in EquipmentInstance.objects.filter(actor_id=profile.pk).order_by('pk'):
@@ -72,6 +72,23 @@ def append_checkpoint(profile) -> object | None:
     }
     key = 'checkpoint:' + digest({'actor': profile.pk, 'head': chain.head, 'digest': chain.digest})[:29]
     return append(profile, key, 'checkpoint', payload)
+
+
+def checkpoint_before_battle(profile) -> None:
+    """Capture the settled prefix before writing the next exploration request."""
+    from ..maintenance.policy import archive_enabled
+    from .models import CombatFact, EquipmentInstance
+
+    if not archive_enabled() or is_protected():
+        return
+    facts = CombatFact.objects.filter(actor_id=profile.pk)
+    last_checkpoint = (facts.filter(kind='checkpoint').order_by('-sequence')
+                       .values_list('sequence', flat=True).first()) or 0
+    if not facts.filter(kind='terminal', sequence__gt=last_checkpoint).exists():
+        return
+    if EquipmentInstance.objects.filter(actor_id=profile.pk, rules={}).exists():
+        return  # Legacy equipment remains playable until its rules are backfilled.
+    append_checkpoint(profile)
 
 
 @guarded

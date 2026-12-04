@@ -1,5 +1,6 @@
 """Load bounded business facts and account-visible stable resident identities."""
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from django.db.models import Exists, OuterRef, Q
 from article.access import get_visible_anthology_queryset
 from article.models import Article
@@ -18,6 +19,8 @@ from ..combat.analytics_eligibility import finished_explorations
 from .combat_kills import load_combat_kills
 from ..models import WorldLedger
 from ..fishing.models import FishingProfile, FishingTrip
+from ..fishing.archive_projection import archived_days
+from ..life_time import SHANGHAI, storage_time
 from ..lottery_models import LotteryTicket
 
 
@@ -147,9 +150,9 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
     def window(query, time='created_at'):
         return query.filter(**{time+'__gte': start, time+'__lt': end})
 
-    def add(key, actor, at, category, name='', peer='', peer_name='', *, priority=1):
+    def add(key, actor, at, category, name='', peer='', peer_name='', *, priority=1, count=1):
         # External senders may contribute received interactions, never resident activity totals.
-        facts.events.append(Event(key, actor, at, category, peer, peer_name, name, priority=priority))
+        facts.events.append(Event(key, actor, at, category, peer, peer_name, name, count=count, priority=priority))
 
     visible = tuple(get_visible_anthology_queryset(request).values_list('coll_id', flat=True))
     article_identities = sorted(
@@ -240,6 +243,10 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
         add('travel:'+row.pk, row.actor_id, row.departed_at, 'travel')
     for row in window(FishingTrip.objects.filter(owner_id=owner, actor_id__in=relevant_actors, ended_at__isnull=False), 'departed_at').only('id', 'actor_id', 'departed_at'):
         add('fishing:'+row.pk, row.actor_id, row.departed_at, 'fishing')
+    for actor, day, counters in archived_days(owner, start, end):
+        if actor in relevant_actors and counters['trips']:
+            at = storage_time(datetime.combine(date.fromisoformat(day), time.min, SHANGHAI))
+            add(f'fishing:archive:{actor}:{day}', actor, at, 'fishing', count=counters['trips'])
     for row in window(LotteryTicket.objects.filter(owner_id=owner, round__owner_id=owner,
                                                     actor_id__in=relevant_actors)).only('purchase_key', 'actor_id', 'created_at'):
         add('lottery:'+row.purchase_key+':'+row.actor_id, row.actor_id, row.created_at, 'lottery')

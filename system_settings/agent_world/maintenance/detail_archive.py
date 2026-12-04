@@ -1,21 +1,29 @@
 """Rolling retention pruners for market, farm, life, WorldAction, run records, and work activities."""
+from collections import Counter
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.db.models.fields.json import KT
 from django.utils import timezone
 
 from system_settings.models import AgentActivity, AgentRunRecord, WorldAction
+from ..alchemy_sync import checkpoint_all as checkpoint_alchemy
 from ..analytics.archive import enqueue, sealed_days_for
-from ..combat.models import Exploration
+from ..combat.models import CombatFact, CombatIntegrity, Exploration
+from ..cooking_sync import checkpoint_all as checkpoint_cooking
 from ..farm_gate import guarded
 from ..farm_models import AgentFarm, FarmOperation
+from ..fishing.models import FishingTrip
 from ..life_models import LifeCycle, LifeInterleavingState, LifeItem, LifeRevision
+from ..life_sync import checkpoint_all as checkpoint_life
 from ..life_time import SHANGHAI, local_time, storage_time
 from ..lottery_models import LotteryTicket
-from ..market_models import MarketListing, MarketSession, MarketTransaction
+from ..market_models import MarketBatch, MarketListing, MarketSession, MarketTransaction
+from ..market_sync import refresh_restored_checkpoints as refresh_market_checkpoints
 from ..models import WorldLedger
-from .ledger_archive import _active_owners, _globally_sealed_days
+from ..travel_models import AgentInventoryItem
+from .ledger_archive import _active_owners, _globally_sealed_days, fold_agent_ledger_rows_in_tx
 from .sync_state_prune import delete_with_sync_state
 
 
@@ -40,57 +48,301 @@ def _sealed_owner_days(rows_owner_day: list[tuple[str, object]], *, dry_run: boo
     return result
 
 
+def _farm_protected_refs(owner: str | None = None) -> tuple[set[str], set[str], set[str], set[str], set[str]]:
+    """Collect live cross-domain IDs referenced by AgentFarm.state for market, life, and WorldAction sync."""
+    tx_ids: set[str] = set()
+    session_ids: set[str] = set()
+    life_item_ids: set[str] = set()
+    plan_ids: set[str] = set()
+    automation_action_ids: set[str] = set()
+
+    qs = AgentFarm.objects.all()
+    if owner is not None:
+        qs = qs.filter(owner_id=owner)
+    for state in qs.values_list('state', flat=True):
+        if not isinstance(state, dict):
+            continue
+        for animal in state.get('animals') or []:
+            if isinstance(animal, dict) and animal.get('market_trade_id'):
+                tx_ids.add(str(animal['market_trade_id']))
+        for key in state.get('market_purchase_keys') or []:
+            if key:
+                tx_ids.add(str(key))
+        auto = state.get('automation')
+        if isinstance(auto, dict) and auto.get('id'):
+            automation_action_ids.add(str(auto['id']))
+        for pid, plan in (state.get('planting_plans') or {}).items():
+            plan_ids.add(str(pid))
+            if not isinstance(plan, dict):
+                continue
+            if plan.get('item_id'):
+                life_item_ids.add(str(plan['item_id']))
+            for purchase in plan.get('purchases') or []:
+                if isinstance(purchase, dict) and purchase.get('id'):
+                    tx_ids.add(str(purchase['id']))
+            for version in plan.get('versions') or []:
+                origin = version.get('market_source') if isinstance(version, dict) else None
+                if isinstance(origin, dict) and origin.get('session_id'):
+                    session_ids.add(str(origin['session_id']))
+    return tx_ids, session_ids, life_item_ids, plan_ids, automation_action_ids
+
+
+def _combat_fact_market_refs(owner: str | None = None, *, prefix_cutoffs=None) -> tuple[set[str], set[str]]:
+    """Collect MarketTransaction and MarketListing IDs referenced by surviving CombatFact rows."""
+    tx_ids: set[str] = set()
+    listing_ids: set[str] = set()
+    qs = CombatFact.objects.filter(kind__in=('trade', 'gear_trade_in', 'gear_trade_out'))
+    if owner is not None:
+        qs = qs.filter(owner_id=owner)
+    for actor, sequence, payload in qs.values_list('actor_id', 'sequence', 'payload').iterator(chunk_size=1000):
+        if prefix_cutoffs and sequence < prefix_cutoffs.get(actor, 0):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if payload.get('transaction_id'):
+            tx_ids.add(str(payload['transaction_id']))
+        if payload.get('listing_id'):
+            listing_ids.add(str(payload['listing_id']))
+        res = payload.get('result')
+        if isinstance(res, dict) and res.get('listing_id'):
+            listing_ids.add(str(res['listing_id']))
+    return tx_ids, listing_ids
+
+
 @guarded
 def archive_market_details(*, owner: str | None = None, retention_days: int = 14,
-                           max_rows: int = 20000, dry_run: bool = False, now=None) -> dict:
-    """Prune aged closed market transactions, sessions, and non-active listings after sealing & ledger folding."""
+                           max_rows: int = 20000, dry_run: bool = False, now=None,
+                           listing_ids: set[str] | None = None, prefix_cutoffs=None) -> dict:
+    """Prune aged closed market transactions, coupled market:* ledgers, sessions, and closed listings safely."""
+    if prefix_cutoffs and (not dry_run or listing_ids is None):
+        raise ValueError('战斗截断边界仅供指定挂牌的市场归档预览')
     cutoff_day, cutoff_dt = _cutoff_for(retention_days, now)
 
-    # 1. MarketTransaction: non-active session, older than cutoff, sealed day, and no live WorldLedger dependency.
-    live_ledger_tx_ids = set(
-        WorldLedger.objects.exclude(kind='opening')
-        .filter(snapshot__has_key='market_transaction_id')
-        .values_list('snapshot__market_transaction_id', flat=True)
-    )
-    tx_qs = MarketTransaction.objects.filter(
-        created_at__lt=cutoff_dt,
-    ).exclude(session__status='active')
-    if owner is not None:
-        tx_qs = tx_qs.filter(owner_id=owner)
-    tx_candidates = list(tx_qs.order_by('created_at', 'pk').values('id', 'owner_id', 'created_at')[:max_rows])
-    sealed_tx = _sealed_owner_days(
-        [(r['owner_id'], local_time(r['created_at']).date()) for r in tx_candidates], dry_run=dry_run,
-    )
-    tx_pks = [
-        r['id'] for r in tx_candidates
-        if str(r['id']) not in live_ledger_tx_ids
-        and local_time(r['created_at']).date() in sealed_tx.get(r['owner_id'], set())
-    ]
+    # Collect all cross-domain protected MarketTransaction, MarketListing, and MarketSession IDs.
+    protected_tx_ids: set[str] = set()
+    protected_listing_ids: set[str] = set()
 
-    # 2. MarketListing: non-active, updated_at < cutoff, sealed day.
-    listing_qs = MarketListing.objects.exclude(status='active').filter(updated_at__lt=cutoff_dt)
+    farm_tx_ids, farm_session_ids, _, _, _ = _farm_protected_refs(owner)
+    protected_tx_ids.update(farm_tx_ids)
+
+    combat_tx_ids, combat_listing_ids = _combat_fact_market_refs(owner, prefix_cutoffs=prefix_cutoffs)
+    protected_tx_ids.update(combat_tx_ids)
+    protected_listing_ids.update(combat_listing_ids)
+
+    # MarketBatch.purchase_keys (reconcile_market)
+    batch_qs = MarketBatch.objects.all()
     if owner is not None:
-        listing_qs = listing_qs.filter(owner_id=owner)
-    listing_candidates = list(
-        listing_qs.order_by('updated_at', 'pk').values('id', 'owner_id', 'created_at', 'updated_at')[:max_rows]
+        batch_qs = batch_qs.filter(owner_id=owner)
+    for keys in batch_qs.values_list('purchase_keys', flat=True):
+        if isinstance(keys, list):
+            protected_tx_ids.update(str(k) for k in keys if k)
+
+    # AgentInventoryItem.source['market_trade_id'] (reconcile_market._validate_inventory_transfers)
+    inv_qs = AgentInventoryItem.objects.filter(source__has_key='market_trade_id')
+    if owner is not None:
+        inv_qs = inv_qs.filter(owner_id=owner)
+    for src in inv_qs.values_list('source', flat=True).iterator(chunk_size=1000):
+        if isinstance(src, dict) and src.get('market_trade_id'):
+            protected_tx_ids.add(str(src['market_trade_id']))
+
+    # Surviving LifeItem.context['debit_keys'] (reconcile_life)
+    life_debit_ids = {
+        str(key)
+        for context in LifeItem.objects.filter(context__has_key='debit_keys').values_list('context', flat=True).iterator()
+        for key in (context.get('debit_keys', []) if isinstance(context, dict) else [])
+        if key
+    }
+    for key in life_debit_ids:
+        if key.startswith('market:'):
+            parts = key.split(':')
+            if len(parts) >= 2 and parts[1]:
+                protected_tx_ids.add(parts[1])
+
+    # Load MarketListings to decide coupled closed-listing + listing-transaction retirement.
+    all_listings_qs = MarketListing.objects.all()
+    if owner is not None:
+        all_listings_qs = all_listings_qs.filter(owner_id=owner)
+    if listing_ids is not None:
+        all_listings_qs = all_listings_qs.filter(pk__in=listing_ids)
+    all_listings = list(
+        all_listings_qs.values('id', 'owner_id', 'status', 'created_at', 'updated_at', 'operation_keys', 'item')
     )
-    sealed_list = _sealed_owner_days(
-        [
-            (r['owner_id'], local_time(dt).date())
-            for r in listing_candidates for dt in (r['created_at'], r['updated_at']) if dt is not None
-        ],
-        dry_run=dry_run,
+    listing_by_id = {str(r['id']): r for r in all_listings}
+
+    listing_kinds = ('list', 'list_combat_equipment', 'buy_listing', 'withdraw')
+    listing_tx_qs = MarketTransaction.objects.filter(
+        operation__kind__in=listing_kinds,
     )
-    listing_pks = [
-        r['id'] for r in listing_candidates
-        if local_time(r['created_at']).date() in sealed_list.get(r['owner_id'], set())
-        and local_time(r['updated_at']).date() in sealed_list.get(r['owner_id'], set())
-    ]
+    if owner is not None:
+        listing_tx_qs = listing_tx_qs.filter(owner_id=owner)
+    tx_by_listing: dict[str, set[str]] = {}
+    listing_tx_meta: dict[str, dict] = {}
+    for row in listing_tx_qs.values(
+        'id', 'owner_id', 'actor_id', 'created_at', 'session__status', 'operation', 'result',
+    ).iterator(chunk_size=2000):
+        tid = str(row['id'])
+        op = row['operation'] if isinstance(row['operation'], dict) else {}
+        res = row['result'] if isinstance(row['result'], dict) else {}
+        kind = op.get('kind')
+        lid = str((res.get('listing_id') if kind in ('list', 'list_combat_equipment') else op.get('listing_id')) or '')
+        if lid:
+            tx_by_listing.setdefault(lid, set()).add(tid)
+        listing_tx_meta[tid] = {
+            'id': tid,
+            'owner_id': row['owner_id'],
+            'actor_id': row['actor_id'],
+            'created_at': row['created_at'],
+            'session_status': row['session__status'],
+            'kind': kind,
+            'quantity': res.get('quantity'),
+            'has_fishing': 'fishing_sku' in res,
+            'listing_id': lid,
+        }
+    for lid, lrow in listing_by_id.items():
+        for k in (lrow.get('operation_keys') or []):
+            if k:
+                tx_by_listing.setdefault(lid, set()).add(str(k))
+
+    # Determine sealed days for listings & listing transactions.
+    list_owner_days: list[tuple[str, object]] = []
+    for lrow in all_listings:
+        if lrow['status'] != 'active' and lrow['updated_at'] and lrow['updated_at'] < cutoff_dt:
+            for dt in (lrow['created_at'], lrow['updated_at']):
+                if dt is not None:
+                    list_owner_days.append((lrow['owner_id'], local_time(dt).date()))
+    for meta in listing_tx_meta.values():
+        if meta['created_at'] and meta['created_at'] < cutoff_dt:
+            list_owner_days.append((meta['owner_id'], local_time(meta['created_at']).date()))
+    sealed_listings = _sealed_owner_days(list_owner_days, dry_run=dry_run)
+
+    existing_combat_chains = set(CombatIntegrity.objects.values_list('pk', flat=True))
+
+    retire_listing_pks: list[str] = []
+    retire_listing_tx_pks: list[str] = []
+    combat_material_deltas: dict[str, Counter] = {}
+    budget_left = max(1, int(max_rows))
+
+    for lid, lrow in sorted(listing_by_id.items(), key=lambda kv: (kv[1]['updated_at'] or cutoff_dt, kv[0])):
+        sku = str(((lrow.get('item') or {}).get('source') or {}).get('sku') or '')
+        # FishingIntegrity hashes all fish.* listings & transactions; never prune them here.
+        is_candidate = (
+            lrow['status'] != 'active'
+            and lrow['updated_at'] is not None
+            and lrow['updated_at'] < cutoff_dt
+            and lid not in protected_listing_ids
+            and not sku.startswith('fish.')
+            and lrow['created_at'] is not None
+            and local_time(lrow['created_at']).date() in sealed_listings.get(lrow['owner_id'], set())
+            and local_time(lrow['updated_at']).date() in sealed_listings.get(lrow['owner_id'], set())
+        )
+        linked_txs = sorted(tx_by_listing.get(lid, set()))
+        if not is_candidate:
+            protected_tx_ids.update(linked_txs)
+            continue
+
+        # Every linked MarketTransaction must also be eligible to retire atomically with the listing.
+        can_retire_group = True
+        group_deltas: list[tuple[str, str, int]] = []
+        for tid in linked_txs:
+            if tid in protected_tx_ids:
+                can_retire_group = False
+                break
+            meta = listing_tx_meta.get(tid)
+            if meta is None:
+                # Transaction already gone or non-listing kind in operation_keys; fetch check via protection.
+                continue
+            if (meta['session_status'] == 'active'
+                    or meta['has_fishing']
+                    or not meta['created_at']
+                    or meta['created_at'] >= cutoff_dt
+                    or local_time(meta['created_at']).date() not in sealed_listings.get(meta['owner_id'], set())):
+                can_retire_group = False
+                break
+            if sku.startswith('combat.material.') and meta['kind'] in ('list', 'buy_listing', 'withdraw'):
+                qty = meta['quantity']
+                if meta['actor_id'] not in existing_combat_chains or type(qty) is not int or qty < 1:
+                    can_retire_group = False
+                    break
+                delta = -qty if meta['kind'] == 'list' else qty
+                group_deltas.append((meta['actor_id'], sku, delta))
+
+        if can_retire_group and (len(linked_txs) <= budget_left or not linked_txs):
+            retire_listing_pks.append(lid)
+            retire_listing_tx_pks.extend(linked_txs)
+            budget_left = max(0, budget_left - len(linked_txs))
+            for actor_id, mat_sku, delta in group_deltas:
+                combat_material_deltas.setdefault(actor_id, Counter())[mat_sku] += delta
+        else:
+            protected_tx_ids.update(linked_txs)
+
+    # Also protect any orphan listing-kind tx whose listing still exists and wasn't retired.
+    retire_listing_set = set(retire_listing_pks)
+    for tid, meta in listing_tx_meta.items():
+        if meta['listing_id'] and meta['listing_id'] not in retire_listing_set:
+            protected_tx_ids.add(tid)
+
+    # Collect non-listing aged sealed MarketTransaction rows (shop trades, combat sales, potion buys, etc.).
+    retire_listing_tx_set = set(retire_listing_tx_pks)
+    other_tx_pks: list[str] = []
+    if budget_left > 0 and listing_ids is None:
+        tx_qs = (
+            MarketTransaction.objects.filter(created_at__lt=cutoff_dt)
+            .exclude(session__status='active')
+            .exclude(result__has_key='fishing_sku')
+            .exclude(Q(operation__has_key='kind') & Q(operation__kind__in=listing_kinds))
+        )
+        if owner is not None:
+            tx_qs = tx_qs.filter(owner_id=owner)
+        # Fetch slightly more than budget_left if some are protected, bounded for memory safety.
+        tx_candidates = list(
+            tx_qs.order_by('created_at', 'pk').values('id', 'owner_id', 'created_at')[:budget_left]
+        )
+        sealed_tx = _sealed_owner_days(
+            [(r['owner_id'], local_time(r['created_at']).date()) for r in tx_candidates], dry_run=dry_run,
+        )
+        other_tx_pks = [
+            r['id'] for r in tx_candidates
+            if str(r['id']) not in protected_tx_ids
+            and str(r['id']) not in retire_listing_tx_set
+            and local_time(r['created_at']).date() in sealed_tx.get(r['owner_id'], set())
+        ]
+
+    # Deduplicate while preserving deterministic order.
+    tx_pks = list(dict.fromkeys([*retire_listing_tx_pks, *other_tx_pks]))
+    # Ensure we only count actually-existing MarketTransaction rows.
+    if retire_listing_tx_pks:
+        existing_tx_set = set()
+        for start in range(0, len(tx_pks), 2000):
+            existing_tx_set.update(
+                MarketTransaction.objects.filter(pk__in=tx_pks[start:start + 2000]).values_list('id', flat=True)
+            )
+        tx_pks = [pk for pk in tx_pks if pk in existing_tx_set]
+
+    # Collect coupled market:* WorldLedger entries for these retiring transactions.
+    coupled_ledgers_by_agent: dict[str, list[str]] = {}
+    coupled_ledger_count = 0
+    if tx_pks:
+        for start in range(0, len(tx_pks), 2000):
+            chunk = tx_pks[start:start + 2000]
+            for lid, aid in (
+                WorldLedger.objects.exclude(kind='opening')
+                .filter(snapshot__market_transaction_id__in=chunk)
+                .values_list('id', 'agent_id')
+            ):
+                if str(lid) in life_debit_ids:
+                    continue
+                coupled_ledgers_by_agent.setdefault(aid, []).append(lid)
+                coupled_ledger_count += 1
 
     if dry_run:
-        # Estimate sessions that will become empty once tx_pks are removed.
+        if listing_ids is not None:
+            return {'listing_ids': retire_listing_pks}
         tx_pk_set = set(tx_pks)
-        sess_qs = MarketSession.objects.exclude(status='active').filter(created_at__lt=cutoff_dt)
+        sess_qs = (
+            MarketSession.objects.exclude(status='active')
+            .filter(created_at__lt=cutoff_dt)
+            .exclude(pk__in=farm_session_ids)
+        )
         if owner is not None:
             sess_qs = sess_qs.filter(owner_id=owner)
         remaining_sess_ids = set(
@@ -108,25 +360,47 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
         )
         return {
             'transactions_deleted': len(tx_pks),
+            'ledgers_folded': coupled_ledger_count,
             'sessions_deleted': sess_count,
-            'listings_deleted': len(listing_pks),
+            'listings_deleted': len(retire_listing_pks),
             'cutoff_day': cutoff_day.isoformat(),
         }
 
     with transaction.atomic():
-        tx_deleted = delete_with_sync_state(MarketTransaction, tx_pks)
+        # 1. Fold combat.material.* deltas from retiring listing trades into CombatIntegrity.archive_stock.
+        if combat_material_deltas:
+            for actor_id in sorted(combat_material_deltas):
+                chain = CombatIntegrity.objects.select_for_update().filter(pk=actor_id).first()
+                if chain is None:
+                    continue
+                stock = Counter(chain.archive_stock or {})
+                for mat_sku, delta in combat_material_deltas[actor_id].items():
+                    stock[mat_sku] += delta
+                chain.archive_stock = dict(sorted((k, v) for k, v in stock.items() if v))
+                chain.save(update_fields=['archive_stock'])
 
-        # 3. MarketSession: non-active, older than cutoff, sealed day, ZERO remaining MarketTransaction (PROTECT FK).
+        # 2. Fold coupled market:* WorldLedger entries with strict balance invariance.
+        ledgers_folded = 0
+        for aid, ledger_pks in sorted(coupled_ledgers_by_agent.items()):
+            ledgers_folded += fold_agent_ledger_rows_in_tx(aid, ledger_pks, cutoff_dt)
+
+        # 3. Delete retiring MarketTransaction and closed MarketListing rows.
+        tx_deleted = delete_with_sync_state(MarketTransaction, tx_pks)
+        listing_deleted = delete_with_sync_state(MarketListing, retire_listing_pks)
+
+        # 4. Delete empty closed aged sealed MarketSession rows (PROTECT FK cleared above).
         has_tx = MarketTransaction.objects.filter(session_id=OuterRef('pk'))
         sess_qs = (
             MarketSession.objects.exclude(status='active')
             .filter(created_at__lt=cutoff_dt)
+            .exclude(pk__in=farm_session_ids)
             .annotate(_has_tx=Exists(has_tx))
             .filter(_has_tx=False)
         )
         if owner is not None:
             sess_qs = sess_qs.filter(owner_id=owner)
-        sess_candidates = list(sess_qs.order_by('created_at', 'pk').values('id', 'owner_id', 'created_at')[:max_rows])
+        sess_candidates = (list(sess_qs.order_by('created_at', 'pk').values('id', 'owner_id', 'created_at')[:max_rows])
+                           if listing_ids is None else [])
         sealed_sess = _sealed_owner_days(
             [(r['owner_id'], local_time(r['created_at']).date()) for r in sess_candidates], dry_run=False,
         )
@@ -135,48 +409,269 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
             if local_time(r['created_at']).date() in sealed_sess.get(r['owner_id'], set())
         ]
         sess_deleted = delete_with_sync_state(MarketSession, sess_pks)
-        listing_deleted = delete_with_sync_state(MarketListing, listing_pks)
+
+        # 5. Refresh integrity checkpoints ONCE after batch deletion inside suspend_tracking().
+        if tx_deleted or listing_deleted or sess_deleted:
+            refresh_market_checkpoints()
+            checkpoint_cooking()
+            checkpoint_alchemy()
 
     return {
         'transactions_deleted': tx_deleted,
+        'ledgers_folded': ledgers_folded,
         'sessions_deleted': sess_deleted,
         'listings_deleted': listing_deleted,
         'cutoff_day': cutoff_day.isoformat(),
     }
 
 
+def _prunable_farm_plans(state: dict, cutoff_day, sealed: set) -> set[str]:
+    """Identify aged terminal sealed planting_plans that are no longer referenced by growing plots."""
+    if not isinstance(state, dict):
+        return set()
+    plans = state.get('planting_plans')
+    if not isinstance(plans, dict) or not plans:
+        return set()
+    current_pid = str(state.get('planting_plan_id') or '')
+    plot_plan_ids: set[str] = set()
+    for plot in state.get('plots') or []:
+        crop = plot.get('crop') if isinstance(plot, dict) else None
+        origin = crop.get('planting_origin') if isinstance(crop, dict) else None
+        if isinstance(origin, dict) and origin.get('plan_id'):
+            plot_plan_ids.add(str(origin['plan_id']))
+
+    cutoff_iso = cutoff_day.isoformat()
+    prunable: set[str] = set()
+    for pid, plan in plans.items():
+        if str(pid) == current_pid or str(pid) in plot_plan_ids or not isinstance(plan, dict):
+            continue
+        if plan.get('status') not in ('completed', 'expired', 'cancelled'):
+            continue
+        day_str = str(plan.get('day') or '')
+        if not day_str or day_str >= cutoff_iso:
+            continue
+        try:
+            plan_day = datetime.fromisoformat(day_str).date()
+        except ValueError:
+            continue
+        if plan_day in sealed:
+            prunable.add(str(pid))
+    return prunable
+
+
+def _compute_farm_prefix_cut(state: dict, ops_by_id: dict, surviving_plan_ids: set[str],
+                             cutoff_dt, sealed: set, max_rows: int,
+                             protected_operations: set[str]) -> tuple[int, int, dict[str, str]]:
+    """Find the longest strict prefix of operation_keys that preserves validate_chain and validate_bonus_chain."""
+    keys = state.get('operation_keys') or []
+    if not isinstance(keys, list) or not keys:
+        return 0, int(state.get('archive_planting_experience', 0) or 0), dict(state.get('archive_yield_remainders') or {})
+
+    auto = state.get('automation')
+    auto_plan_id = str(auto['id']) if isinstance(auto, dict) and auto.get('id') else ''
+
+    experience = int(state.get('archive_planting_experience', 0) or 0)
+    remainders: dict[str, str] = {
+        str(k): str(v) for k, v in (state.get('archive_yield_remainders') or {}).items()
+        if Decimal(str(v))
+    }
+    open_cycles: set[str] = set()
+
+    best_cut = 0
+    best_exp = experience
+    best_rem = dict(remainders)
+
+    limit = min(len(keys), max(1, int(max_rows)))
+    for idx in range(limit):
+        op_id = str(keys[idx])
+        op = ops_by_id.get(op_id)
+        if op is None or op_id in protected_operations:
+            break
+        if op['created_at'] is None or op['created_at'] >= cutoff_dt:
+            break
+        if local_time(op['created_at']).date() not in sealed:
+            break
+
+        operation = op['operation'] if isinstance(op['operation'], dict) else {}
+        result = op['result'] if isinstance(op['result'], dict) else {}
+
+        # Never retire an operation still referenced by a surviving planting_plan or legacy automation plan.
+        if ((result.get('planting_plan_id') and str(result['planting_plan_id']) in surviving_plan_ids)
+                or (result.get('investment_plan_id') and str(result['investment_plan_id']) in surviving_plan_ids)
+                or (auto_plan_id and str(result.get('automatic_plan_id') or '') == auto_plan_id)):
+            break
+
+        kind = operation.get('kind')
+        if kind == 'plant':
+            for crop in result.get('cycles') or []:
+                if isinstance(crop, dict) and crop.get('cycle_id'):
+                    open_cycles.add(str(crop['cycle_id']))
+        elif kind == 'harvest' and 'harvested' in result:
+            for harvested in result.get('harvested') or []:
+                crop = harvested.get('crop') if isinstance(harvested, dict) else None
+                if isinstance(crop, dict) and crop.get('quality_version') == 1 and crop.get('cycle_id'):
+                    open_cycles.discard(str(crop['cycle_id']))
+            exp_after = result.get('experience_after')
+            if type(exp_after) is int and exp_after >= experience:
+                experience = exp_after
+
+        for entry in result.get('production_bonus') or []:
+            if isinstance(entry, dict) and entry.get('sku') and 'remainder_after' in entry:
+                after = Decimal(str(entry['remainder_after']))
+                if after:
+                    remainders[str(entry['sku'])] = str(after)
+                else:
+                    remainders.pop(str(entry['sku']), None)
+
+        # Safe prefix boundary: zero open planted cycles crossing the cut.
+        if not open_cycles:
+            best_cut = idx + 1
+            best_exp = experience
+            best_rem = dict(remainders)
+
+    return best_cut, best_exp, best_rem
+
+
 @guarded
 def archive_farm_operations(*, owner: str | None = None, retention_days: int = 14,
                             max_rows: int = 20000, dry_run: bool = False, now=None) -> dict:
-    """Prune aged FarmOperation records after sealing, protecting keys referenced in AgentFarm.state."""
+    """Prune aged terminal planting_plans and prefix-archive sealed FarmOperation rows with chain baselines."""
     cutoff_day, cutoff_dt = _cutoff_for(retention_days, now)
-    farms_qs = AgentFarm.objects.all()
+    farms_qs = AgentFarm.objects.order_by('pk')
     if owner is not None:
         farms_qs = farms_qs.filter(owner_id=owner)
-    protected_keys: set[str] = set()
-    for state in farms_qs.values_list('state', flat=True):
-        if isinstance(state, dict):
-            for key in state.get('operation_keys', []) or []:
-                if key:
-                    protected_keys.add(str(key))
+    protected_by_actor: dict[str, set[str]] = {}
+    charges = LifeItem.objects.filter(actor_id__in=farms_qs.order_by().values('pk'), context__has_key='debit_keys')
+    for actor, context in charges.values_list('actor_id', 'context').iterator(chunk_size=1000):
+        keys = context.get('debit_keys') if isinstance(context, dict) else None
+        if isinstance(keys, list):
+            protected_by_actor.setdefault(actor, set()).update(
+                key.removeprefix('farm:') for key in keys if isinstance(key, str) and key.startswith('farm:')
+            )
+    farms = list(farms_qs)
 
-    qs = FarmOperation.objects.filter(created_at__lt=cutoff_dt).select_related('farm')
-    if owner is not None:
-        qs = qs.filter(farm__owner_id=owner)
-    candidates = list(qs.order_by('created_at', 'pk').values('id', 'farm__owner_id', 'created_at')[:max_rows])
-    sealed = _sealed_owner_days(
-        [(r['farm__owner_id'], local_time(r['created_at']).date()) for r in candidates], dry_run=dry_run,
-    )
-    pks = [
-        r['id'] for r in candidates
-        if str(r['id']) not in protected_keys
-        and local_time(r['created_at']).date() in sealed.get(r['farm__owner_id'], set())
-    ]
-    if dry_run:
-        return {'farm_operations_deleted': len(pks), 'cutoff_day': cutoff_day.isoformat()}
-    with transaction.atomic():
-        deleted = delete_with_sync_state(FarmOperation, pks)
-    return {'farm_operations_deleted': deleted, 'cutoff_day': cutoff_day.isoformat()}
+    total_deleted = 0
+    total_ledgers_folded = 0
+    total_plans_pruned = 0
+    remaining = max(1, int(max_rows))
+    any_farm_updated = False
+
+    for farm in farms:
+        if remaining <= 0:
+            break
+        state = farm.state if isinstance(farm.state, dict) else {}
+        protected_operations = protected_by_actor.get(farm.pk, set())
+        keys = state.get('operation_keys') or []
+        plans = state.get('planting_plans') or {}
+
+        ops_rows = list(
+            FarmOperation.objects.filter(farm=farm)
+            .values('id', 'created_at', 'operation', 'result')
+        )
+        ops_by_id = {str(r['id']): r for r in ops_rows}
+        key_set = {str(k) for k in keys}
+        orphan_ops = [
+            r for r in ops_rows
+            if str(r['id']) not in key_set and str(r['id']) not in protected_operations
+            and r['created_at'] is not None and r['created_at'] < cutoff_dt
+        ]
+
+        days = {local_time(r['created_at']).date() for r in ops_rows if r['created_at'] is not None}
+        for plan in plans.values():
+            if isinstance(plan, dict) and plan.get('day'):
+                try:
+                    days.add(datetime.fromisoformat(str(plan['day'])).date())
+                except ValueError:
+                    pass
+        sealed = sealed_days_for(farm.owner_id, days)
+        missing = {d for d in days if d < cutoff_day and d not in sealed}
+        if missing and not dry_run:
+            enqueue(farm.owner_id, sorted(missing))
+
+        prunable_plans = _prunable_farm_plans(state, cutoff_day, sealed)
+        surviving_plan_ids = {str(pid) for pid in plans if str(pid) not in prunable_plans}
+        cut, exp_at_cut, rem_at_cut = _compute_farm_prefix_cut(
+            state, ops_by_id, surviving_plan_ids, cutoff_dt, sealed, remaining, protected_operations,
+        )
+        retire_prefix_pks = [str(k) for k in keys[:cut]]
+        orphan_pks = [
+            str(r['id']) for r in orphan_ops
+            if local_time(r['created_at']).date() in sealed
+        ][:max(0, remaining - len(retire_prefix_pks))]
+        retire_all_pks = list(dict.fromkeys([*retire_prefix_pks, *orphan_pks]))
+
+        if not prunable_plans and not retire_all_pks:
+            continue
+
+        if dry_run:
+            total_plans_pruned += len(prunable_plans)
+            total_deleted += len(retire_all_pks)
+            if retire_all_pks:
+                total_ledgers_folded += (
+                    WorldLedger.objects.filter(pk__in=[f'farm:{pk}' for pk in retire_all_pks], agent_id=farm.pk)
+                    .exclude(kind='opening').count()
+                )
+            remaining -= len(retire_all_pks)
+            continue
+
+        with transaction.atomic():
+            locked_farm = AgentFarm.objects.select_for_update().get(pk=farm.pk)
+            locked_state = dict(locked_farm.state) if isinstance(locked_farm.state, dict) else {}
+            locked_keys = list(locked_state.get('operation_keys') or [])
+            # Verify prefix did not change concurrently before modifying state.
+            if cut > 0 and [str(k) for k in locked_keys[:cut]] != retire_prefix_pks:
+                continue
+
+            folded = fold_agent_ledger_rows_in_tx(
+                locked_farm.pk, [f'farm:{pk}' for pk in retire_all_pks], cutoff_dt,
+            ) if retire_all_pks else 0
+
+            state_changed = False
+            if prunable_plans and isinstance(locked_state.get('planting_plans'), dict):
+                new_plans = {
+                    pid: p for pid, p in locked_state['planting_plans'].items()
+                    if str(pid) not in prunable_plans
+                }
+                if len(new_plans) != len(locked_state['planting_plans']):
+                    total_plans_pruned += len(locked_state['planting_plans']) - len(new_plans)
+                    locked_state['planting_plans'] = new_plans
+                    state_changed = True
+
+            if cut > 0:
+                retire_prefix_set = set(retire_prefix_pks)
+                locked_state['operation_keys'] = locked_keys[cut:]
+                if 'yield_bonus_keys' in locked_state and isinstance(locked_state['yield_bonus_keys'], list):
+                    locked_state['yield_bonus_keys'] = [
+                        k for k in locked_state['yield_bonus_keys'] if str(k) not in retire_prefix_set
+                    ]
+                if exp_at_cut > 0 or 'archive_planting_experience' in locked_state:
+                    locked_state['archive_planting_experience'] = exp_at_cut
+                if rem_at_cut:
+                    locked_state['archive_yield_remainders'] = rem_at_cut
+                else:
+                    locked_state.pop('archive_yield_remainders', None)
+                state_changed = True
+
+            if state_changed:
+                locked_farm.state = locked_state
+                locked_farm.save(update_fields=['state'])
+                any_farm_updated = True
+
+            deleted = delete_with_sync_state(FarmOperation, retire_all_pks) if retire_all_pks else 0
+            total_deleted += deleted
+            total_ledgers_folded += folded
+            remaining -= deleted
+
+    if any_farm_updated and not dry_run:
+        with transaction.atomic():
+            refresh_market_checkpoints()
+
+    return {
+        'farm_operations_deleted': total_deleted,
+        'planting_plans_pruned': total_plans_pruned,
+        'ledgers_folded': total_ledgers_folded,
+        'cutoff_day': cutoff_day.isoformat(),
+    }
 
 
 @guarded
@@ -187,11 +682,26 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
     protected_item_ids = set(
         LifeInterleavingState.objects.exclude(item_id__isnull=True).values_list('item_id', flat=True)
     )
-    item_qs = LifeItem.objects.filter(
-        status__in=('completed', 'rest', 'done', 'skipped', 'cancelled', 'failed'),
-        scheduled_at__lt=cutoff_dt,
-    ).exclude(pk__in=protected_item_ids).exclude(context__has_key='adventure_reservation_id').filter(
-        ~Exists(LotteryTicket.objects.filter(life_item_id=OuterRef('pk'))),
+    _, _, farm_life_ids, _, _ = _farm_protected_refs(owner)
+    protected_item_ids.update(farm_life_ids)
+
+    # Protect LifeItems referenced by blacksmith WorldActions (blacksmith_sync.py:371).
+    for snap in WorldAction.objects.filter(snapshot__has_key='blacksmith').values_list('snapshot', flat=True):
+        if isinstance(snap, dict) and snap.get('life_item_id'):
+            protected_item_ids.add(str(snap['life_item_id']))
+
+    item_qs = (
+        LifeItem.objects.filter(
+            status__in=('completed', 'rest', 'done', 'skipped', 'cancelled', 'failed'),
+            scheduled_at__lt=cutoff_dt,
+        )
+        .exclude(pk__in=protected_item_ids)
+        .exclude(activity='fishing')
+        .exclude(context__has_key='adventure_reservation_id')
+        .filter(
+            ~Exists(LotteryTicket.objects.filter(life_item_id=OuterRef('pk'))),
+            ~Exists(FishingTrip.objects.filter(life_item_id=OuterRef('pk'))),
+        )
     )
     if owner is not None:
         item_qs = item_qs.filter(owner_id=owner)
@@ -219,6 +729,8 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
             cycle_qs = cycle_qs.filter(owner_id=owner)
         cycle_pks = list(cycle_qs.order_by('ends_at', 'pk').values_list('id', flat=True)[:max_rows])
         cycles_deleted = delete_with_sync_state(LifeCycle, cycle_pks)
+        if revs_deleted or items_deleted or cycles_deleted:
+            checkpoint_life()
 
     return {
         'life_items_deleted': items_deleted,
@@ -231,8 +743,42 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
 @guarded
 def archive_world_actions(*, owner: str | None = None, retention_days: int = 7, max_rows: int = 20000,
                           dry_run: bool = False, now=None) -> dict:
-    """Prune aged completed WorldAction rows beyond the stamina replay horizon, keeping photo/pending-notification rows."""
+    """Prune aged completed WorldAction rows while preserving all cross-domain integrity evidence."""
     cutoff_day, cutoff_dt = _cutoff_for(retention_days, now)
+    _, _, _, surviving_plan_ids, automation_action_ids = _farm_protected_refs(owner)
+
+    # Protect WorldActions referenced by surviving CombatFact consumption payloads (frozen_validation.py).
+    protected_action_ids: set[str] = set(automation_action_ids)
+    cf_qs = CombatFact.objects.filter(payload__has_key='consumption')
+    if owner is not None:
+        cf_qs = cf_qs.filter(owner_id=owner)
+    for payload in cf_qs.values_list('payload', flat=True).iterator(chunk_size=1000):
+        if isinstance(payload, dict):
+            for entry in payload.get('consumption') or []:
+                if isinstance(entry, dict) and entry.get('action_id'):
+                    protected_action_ids.add(str(entry['action_id']))
+
+    # Protect WorldActions retained as provenance for surviving planting_plans or agentless LifeItem records.
+    if surviving_plan_ids:
+        protected_action_ids.update(
+            WorldAction.objects.filter(
+                snapshot__has_key='planting_plan_id',
+                snapshot__planting_plan_id__in=surviving_plan_ids,
+            ).values_list('id', flat=True)
+        )
+    life_record_ids = set(
+        LifeItem.objects.exclude(record_id='').values_list('record_id', flat=True)
+    )
+    if life_record_ids:
+        agentless_record_ids = set(
+            AgentRunRecord.objects.filter(pk__in=life_record_ids, agent_id__isnull=True)
+            .values_list('pk', flat=True)
+        )
+        if agentless_record_ids:
+            protected_action_ids.update(
+                WorldAction.objects.filter(record_id__in=agentless_record_ids).values_list('id', flat=True)
+            )
+
     qs = (
         WorldAction.objects.filter(
             status__in=('success', 'failed', 'skipped'),
@@ -240,8 +786,18 @@ def archive_world_actions(*, owner: str | None = None, retention_days: int = 7, 
             created_at__lt=cutoff_dt,
         )
         .filter(Q(consumed_at__isnull=True) | Q(consumed_at__lt=cutoff_dt))
+        .exclude(pk__in=protected_action_ids)
         .exclude(snapshot__has_key='photo')
         .exclude(snapshot__contains={'notification_pending': True})
+        .exclude(snapshot__has_key='blacksmith')
+        .exclude(snapshot__has_key='blacksmith_energy')
+        .exclude(snapshot__has_key='cooking')
+        .exclude(snapshot__has_key='cooking_energy')
+        .exclude(snapshot__has_key='alchemy')
+        .exclude(snapshot__has_key='alchemy_energy')
+        .alias(fishing_trip_id=KT('result__fishing_trip_id'))
+        .exclude(fishing_trip_id__in=FishingTrip.objects.order_by().values('pk'))
+        .exclude(result__has_key='fishing_event_id', result__fishing_trip_id__isnull=True)
     )
     if owner is not None:
         qs = qs.filter(snapshot__owner_id=owner)

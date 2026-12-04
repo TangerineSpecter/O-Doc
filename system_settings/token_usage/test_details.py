@@ -57,6 +57,30 @@ class DetailStorageTests(SimpleTestCase):
         with override_settings(TOKEN_USAGE_DETAILS_ENABLED=False):
             self.assertEqual(request_content('a' * 32, NOW, 'success', NOW)['reason'], 'disabled')
 
+    @override_settings(TOKEN_USAGE_DETAIL_MAX_MB=1)
+    def test_capacity_removes_oldest_details_and_keeps_unrelated_files(self):
+        old = self.root / '2026-10-23' / f'{"a" * 32}.json'
+        newest = self.root / '2026-10-24' / f'{"b" * 32}.json'
+        for file in (old, newest):
+            file.parent.mkdir(parents=True)
+            with file.open('wb') as stream:
+                stream.truncate(768 * 1024)
+        unrelated = old.parent / 'notes.json'
+        unrelated.write_text('keep', encoding='utf-8')
+
+        details.maintain()
+
+        self.assertFalse(old.exists())
+        self.assertTrue(newest.exists())
+        self.assertEqual(unrelated.read_text(encoding='utf-8'), 'keep')
+
+    @override_settings(TOKEN_USAGE_DETAIL_MAX_MB=1)
+    def test_single_oversized_snapshot_is_not_published(self):
+        entry = {**self.entry(), 'response': {'text': 'x' * (1024 * 1024)}}
+        with self.assertRaisesMessage(ValueError, 'exceeds local storage budget'):
+            details.write(entry)
+        self.assertEqual(list((self.root / NOW.date().isoformat()).iterdir()), [])
+
     def test_invalid_unreadable_and_unfinished_snapshots_have_distinct_reasons(self):
         details.write(self.entry())
         path = self.root / '2026-10-24' / f'{"a" * 32}.json'
@@ -79,6 +103,9 @@ class CaptureRecoveryTests(TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / 'details'
         self.enterContext(override_settings(TOKEN_USAGE_DETAILS_ENABLED=True, TOKEN_USAGE_DETAIL_DIR=self.root))
+        from system_settings.agent_world.life_time import local_time
+        self.enterContext(patch('system_settings.agent_world.life_time.local_time', side_effect=lambda value=None: (
+            NOW if value is None else local_time(value))))
 
     def test_transient_write_failure_does_not_disable_rest_of_request(self):
         actual_write = details.write

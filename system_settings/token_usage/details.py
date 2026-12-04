@@ -1,4 +1,4 @@
-"""Local-only full request snapshots, retained for the latest 30 calendar days."""
+"""Local-only request snapshots with calendar retention and capacity cleanup."""
 import base64
 import json
 import logging
@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from datetime import date, datetime, timedelta, timezone as datetime_timezone
 from pathlib import Path
 from threading import Lock
@@ -16,12 +17,22 @@ from django.utils import timezone
 _ID_PATTERN = re.compile(r'^[a-fA-F0-9]{1,40}$')
 _DAY_PATTERN = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _cleanup_lock = Lock()
-_last_cleanup_day = None
+_last_cleanup = None
+_CAPACITY_CHECK_SECONDS = 60
+_DEFAULT_MAX_MB = 200
 logger = logging.getLogger(__name__)
 
 
 def enabled() -> bool:
     return bool(getattr(settings, 'TOKEN_USAGE_DETAILS_ENABLED', True))
+
+
+def _max_bytes() -> int:
+    try:
+        megabytes = int(getattr(settings, 'TOKEN_USAGE_DETAIL_MAX_MB', _DEFAULT_MAX_MB))
+    except (TypeError, ValueError):
+        megabytes = _DEFAULT_MAX_MB
+    return max(1, megabytes) * 1024 * 1024
 
 
 def directory() -> Path:
@@ -80,12 +91,16 @@ def _path(request_id: str, started_at) -> Path:
     return directory() / day / f'{request_id}.json'
 
 
-def _cleanup(root: Path, today: date) -> None:
-    global _last_cleanup_day
+def _cleanup(root: Path, today: date, max_bytes: int) -> None:
+    global _last_cleanup
     with _cleanup_lock:
-        if _last_cleanup_day == today:
+        now = time.monotonic()
+        key = (root, today, max_bytes)
+        if _last_cleanup and _last_cleanup[0] == key and now - _last_cleanup[1] < _CAPACITY_CHECK_SECONDS:
             return
         cutoff = today - timedelta(days=29)
+        files = []
+        total = 0
         if root.exists():
             for candidate in root.iterdir():
                 if candidate.is_symlink() or not candidate.is_dir() or not _DAY_PATTERN.fullmatch(candidate.name):
@@ -96,7 +111,24 @@ def _cleanup(root: Path, today: date) -> None:
                     continue
                 if folder_day < cutoff:
                     shutil.rmtree(candidate)
-        _last_cleanup_day = today
+                    continue
+                for path in candidate.iterdir():
+                    if (path.suffix != '.json' or not _ID_PATTERN.fullmatch(path.stem)
+                            or path.is_symlink() or not path.is_file()):
+                        continue
+                    try:
+                        info = path.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    total += info.st_size
+                    files.append((folder_day, info.st_mtime_ns, path, info.st_size))
+        if total > max_bytes:
+            for _, _, path, size in sorted(files):
+                path.unlink(missing_ok=True)
+                total -= size
+                if total <= max_bytes:
+                    break
+        _last_cleanup = (key, now)
 
 
 def maintain() -> None:
@@ -106,7 +138,7 @@ def maintain() -> None:
         root = directory()
         if root.exists():
             from system_settings.agent_world.life_time import local_time
-            _cleanup(root, local_time().date())
+            _cleanup(root, local_time().date(), _max_bytes())
     except (OSError, ValueError):
         logger.warning('Token request detail retention cleanup failed')
 
@@ -131,6 +163,8 @@ def write(entry: dict) -> None:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(payload, stream, ensure_ascii=False, separators=(',', ':'))
             stream.flush()
+            if os.fstat(stream.fileno()).st_size > _max_bytes():
+                raise ValueError('Token request detail exceeds local storage budget')
             os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:

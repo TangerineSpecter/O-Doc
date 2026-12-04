@@ -265,15 +265,18 @@ def _validate_reward(identity, reward, rows):
             fail('已发奖记录缺少时间')
         if reward['place'] in (1, 2):
             fact = rows.get((PREFIX + 'combatfact', 'tournament:' + identity))
-            if not fact:
-                fail('已发装备缺少战斗事实')
-            validate_equipment_fact(rows, fact)
+            if fact:
+                validate_equipment_fact(rows, fact)
+            else:
+                chain = rows.get((PREFIX + 'combatintegrity', reward['actor_id']))
+                if not chain or not int(chain.get('archive_sequence') or 0):
+                    fail('已发装备缺少战斗事实')
     elif reward['granted_at']:
         fail('未发奖记录含发放时间')
 
 
 def database_data():
-    from .combat.models import CombatFact
+    from .combat.models import CombatFact, CombatIntegrity
     from assets.models import Asset
     from prompts.models import ImageGenerationTask
     art = list(TournamentIllustration.objects.all())
@@ -282,7 +285,7 @@ def database_data():
     asset_ids = {item.asset_id for item in art if item.asset_id}
     for task in tasks:
         asset_ids.update(task.request_data.get('reference_image_ids', []))
-    objects = [obj for model in (*MODELS[:-1], CombatFact) for obj in model.objects.all()]
+    objects = [obj for model in (*MODELS[:-1], CombatFact, CombatIntegrity) for obj in model.objects.all()]
     objects.extend(art)
     objects.extend(tasks)
     objects.extend(Asset.objects.filter(pk__in=asset_ids))

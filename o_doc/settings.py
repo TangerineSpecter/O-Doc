@@ -245,6 +245,7 @@ SYSTEM_LOG_DIR = os.environ.get("ODOC_SYSTEM_LOG_DIR", str(BASE_DIR / "runtime" 
 TOKEN_USAGE_DETAIL_DIR = Path(os.environ.get(
     "ODOC_TOKEN_USAGE_DETAIL_DIR", str(BASE_DIR / "runtime" / "token_usage_details")
 ))
+TOKEN_USAGE_DETAIL_MAX_MB = os.environ.get("ODOC_TOKEN_USAGE_DETAIL_MAX_MB", "200")
 
 # Django/pytest runners must not write diagnostic events to the deployment log directory.
 import sys as _diagnostic_sys

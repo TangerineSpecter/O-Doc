@@ -597,6 +597,29 @@ class SyncManagerTests(TestCase):
         self.assertTrue(summary['unchanged'])
         self.assertIn(manager.remote.snapshot_path(snapshot_id, 'revisions.json'), reads)
 
+    def test_aligned_legacy_token_revisions_are_retired_without_dropping_document_tombstones(self):
+        client, manager, snapshot = self._publish_aligned_snapshot()
+        snapshot_id = snapshot['meta']['snapshot_id']
+        old_key = 'system_settings.agenttokenusage:retired-token'
+        doc_key = 'memos.memo:deleted-document'
+        tombstone = {'hash': 'deleted', 'revision_at': timezone.now().isoformat(),
+                     'origin_device': 'old-device', 'deleted': True}
+        revisions = {**snapshot['revisions'], old_key: tombstone, doc_key: tombstone}
+        path = manager.remote.snapshot_path(snapshot_id, 'revisions.json')
+        client.files[path] = json.dumps(revisions).encode('utf-8')
+        manager._apply_v2_revisions({old_key: tombstone, doc_key: tombstone})
+        self.assertFalse(SyncEntityState.objects.filter(model_label='system_settings.agenttokenusage',
+                                                        object_pk='retired-token').exists())
+        SyncEntityState.objects.create(model_label='system_settings.agenttokenusage', object_pk='retired-token',
+                                       is_deleted=True)
+
+        result, summary, _ = manager.sync_v2(base_snapshot_id=snapshot_id)
+
+        self.assertFalse(summary['unchanged'])
+        self.assertNotIn(old_key, result['revisions'])
+        self.assertEqual(result['revisions'][doc_key], tombstone)
+        self.assertTrue(manager.sync_v2(base_snapshot_id=result['meta']['snapshot_id'])[1]['unchanged'])
+
     def test_local_change_publishes_without_full_merge(self):
         client, manager, snapshot = self._publish_aligned_snapshot()
         snapshot_id = snapshot['meta']['snapshot_id']
