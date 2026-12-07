@@ -73,6 +73,7 @@ def aggregate(facts, first, last, actor=''):
               'expense': money(day['expense'])} for day in days.values()]
     destinations = {row.destination_id for row in facts.journeys if row.actor_id in selected and row.destination_id}
     wins = {row.identity: row.count for row in facts.wins if row.actor_id in selected}
+    archived_win_count = (facts.archived_wins or {}).get(actor, 0) if actor else (facts.archived_wins or {}).get('', 0)
     return {
         'residents': sorted(facts.residents.values(), key=lambda row: (row['departed'], row['name'], row['id'])),
         'overview': {'activeResidents': sum(row['activeDays'] > 0 for row in rows),
@@ -93,6 +94,6 @@ def aggregate(facts, first, last, actor=''):
                      'journeys': sum(row.actor_id in selected for row in facts.journeys),
                      'destinations': len(destinations),
                      'explorations': sum(row.actor_id in selected for row in facts.explorations),
-                     'wins': sum(wins.values())},
+                     'wins': sum(wins.values()) + archived_win_count},
         'comparison': rows, 'notes': sorted(facts.unknown),
     }

@@ -199,6 +199,16 @@ def draw(round_id: str) -> LotteryRound:
     row.save(update_fields=['status', 'result', 'settled_at'])
     config = LotteryConfig.objects.get(pk=row.owner_id)
     create_round(config, row.sequence + 1, row.draws_at)
+    settled_owner, settled_round = row.owner_id, row.pk
+
+    def _refresh_sealed_lottery_days():
+        try:
+            from .analytics.archive import refresh_settled_lottery_days
+            refresh_settled_lottery_days(owner=settled_owner, round_ids={settled_round})
+        except Exception:
+            logger.exception('大乐透开奖后刷新已封账日统计失败 owner=%s round=%s', settled_owner, settled_round)
+
+    transaction.on_commit(_refresh_sealed_lottery_days)
     return row
 
 

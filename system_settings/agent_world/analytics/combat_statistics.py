@@ -41,7 +41,7 @@ def current_jobs(residents):
                  'jobLevel': job_level({'level': level})} for pk, catalog, job, level in profiles if job}
 
 
-def aggregate_combat(residents, runs, kills, finished_ids, *, contributions=False):
+def aggregate_combat(residents, runs, kills, finished_ids, *, contributions=False, archived_entries=()):
     profiles = {p.pk: p for p in CombatProfile.objects.filter(pk__in=residents.keys()).only(
         'id', 'catalog_id', 'progression')}
     catalog_ids = {p.catalog_id for p in profiles.values()} | {run.catalog_id for run in runs}
@@ -117,6 +117,27 @@ def aggregate_combat(residents, runs, kills, finished_ids, *, contributions=Fals
         detail['kills'] += kill.count
         detail['highestLevel'] = max(detail['highestLevel'], count(monster.get('level')))
         row['bossKills'] += kill.count if monster.get('rank') == 'boss' else 0
+    for actor, _day_str, entry in archived_entries or ():
+        row = rows.get(actor)
+        combat_data = entry.get('combat') if isinstance(entry, dict) else None
+        if row is None or not isinstance(combat_data, dict):
+            continue
+        for key in ('explorations', 'settled', 'completed', 'fallen', 'recalled', 'exhausted', 'otherEnded',
+                    'kills', 'bossKills', 'experience', 'elapsedSeconds', 'energy', 'potions'):
+            row[key] += count(combat_data.get(key))
+        row['longestSeconds'] = max(row['longestSeconds'], count(combat_data.get('longestSeconds')))
+        row['destinations'].update(d for d in (combat_data.get('destinations') or ()) if isinstance(d, str) and d)
+        for mid, src in (combat_data.get('monsters') or {}).items():
+            if not isinstance(src, dict):
+                continue
+            detail = row['monsters'].setdefault(mid, {
+                'id': src.get('id') or mid,
+                'name': src.get('name') or '未记录魔物',
+                'kills': 0,
+                'highestLevel': 0,
+            })
+            detail['kills'] += count(src.get('kills'))
+            detail['highestLevel'] = max(detail['highestLevel'], count(src.get('highestLevel')))
     if contributions:
         return {actor: {**row, 'destinations': sorted(row['destinations'])} for actor, row in rows.items()}
     return finish_combat(rows)
@@ -146,4 +167,9 @@ def load_combat_statistics(owner, start, end, residents, *, include_daily=False,
         if finished_departure_ids is None else set(finished_departure_ids))
     kills = load_combat_kills(owner, exploration_ids=finished_ids, actor_ids=residents,
                               include_daily=include_daily)
-    return aggregate_combat(residents, runs, kills, finished_ids, contributions=contributions)
+    from ..combat.archive_days import archived_combat_days
+    archived_entries = list(archived_combat_days(owner, start, end, actor_ids=residents.keys()))
+    return aggregate_combat(
+        residents, runs, kills, finished_ids,
+        contributions=contributions, archived_entries=archived_entries,
+    )

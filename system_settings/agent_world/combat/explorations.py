@@ -429,6 +429,8 @@ def settle(run, profile, status, reason, now):
         if item:revise(item,'战斗探索已结算',status='completed' if execution_completed(status) else 'failed',record_id=record.pk,result={'exploration_id':run.pk,'reason':report})
     append(profile,run.pk+':terminal','terminal',{'status':status,'report':report,'returned':returned,'record_id':record.pk},run)
     adopt_catalog(profile,current())
+    from ..worker import request_archive_wake
+    transaction.on_commit(lambda: request_archive_wake(('combat',)))
     return run
 
 

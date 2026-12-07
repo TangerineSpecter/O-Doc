@@ -79,3 +79,64 @@ def load_lottery_statistics(owner, start, end, residents, *, contributions=False
                 for actor, row in rows.items() if row['tickets'] or row['expense'] or row['prizes']}
     ordered = sorted(rows.values(), key=lambda row: (-(row['prizes'] - row['expense']), -row['winningTickets'], row['id']))
     return {'overview': serialize(total), 'residents': [serialize(row) for row in ordered]}
+
+
+TICKET_COUNT_FIELDS = (
+    'tickets', 'settledTickets', 'pendingTickets', 'winningTickets',
+    'firstTickets', 'secondTickets', 'thirdTickets', 'unwonTickets', 'unknownTickets',
+)
+
+
+def refresh_lottery_contribution(owner: str, start, end, existing_lottery: dict | None) -> tuple[dict, bool]:
+    """Recompute ticket settlement status for a sealed day while preserving frozen ledger amounts."""
+    current = existing_lottery if isinstance(existing_lottery, dict) else {}
+    tickets = list(
+        LotteryTicket.objects.filter(
+            owner_id=owner, round__owner_id=owner, created_at__gte=start, created_at__lt=end,
+        ).select_related('round')
+    )
+    if not tickets:
+        return current, False
+
+    by_actor: dict[str, dict] = {}
+    for ticket in tickets:
+        row = by_actor.setdefault(ticket.actor_id, {
+            **dict.fromkeys(TICKET_COUNT_FIELDS, 0),
+            'roundIds': set(),
+            'winningRoundIds': set(),
+            'purchaseKeys': set(),
+        })
+        row['tickets'] += 1
+        row['roundIds'].add(ticket.round_id)
+        row['purchaseKeys'].add((ticket.actor_id, ticket.purchase_key))
+        if ticket.round.status != 'settled':
+            row['pendingTickets'] += 1
+            continue
+        winning = (ticket.round.result or {}).get('winning_numbers')
+        if not isinstance(winning, list) or len(winning) != 3:
+            row['unknownTickets'] += 1
+            continue
+        row['settledTickets'] += 1
+        matches = len(set(ticket.numbers) & set(winning))
+        field = {3: 'firstTickets', 2: 'secondTickets', 1: 'thirdTickets', 0: 'unwonTickets'}[matches]
+        row[field] += 1
+        if matches:
+            row['winningTickets'] += 1
+            row['winningRoundIds'].add(ticket.round_id)
+
+    updated = {actor: dict(entry) for actor, entry in current.items()}
+    for actor, stats in by_actor.items():
+        base = dict(updated.get(actor) or {
+            **dict.fromkeys(COUNT_FIELDS, 0),
+            **{key: money(Decimal(0)) for key in (*MONEY_FIELDS, 'maxPrize')},
+            'roundIds': [],
+            'winningRoundIds': [],
+            'purchaseKeys': [],
+        })
+        for key in TICKET_COUNT_FIELDS:
+            base[key] = stats[key]
+        base['roundIds'] = sorted(stats['roundIds'])
+        base['winningRoundIds'] = sorted(stats['winningRoundIds'])
+        base['purchaseKeys'] = sorted(key for _, key in stats['purchaseKeys'])
+        updated[actor] = base
+    return updated, updated != current

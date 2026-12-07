@@ -137,6 +137,12 @@ def _validate_source(data,meta=None,*,allow_exploration_review_mismatch=False):
             if not isinstance(stock_plan, dict) or any(
                     not str(key).startswith('combat.') or type(value) is not int for key, value in stock_plan.items()):
                 raise SyncError('战斗归档库存基线无效')
+        if chain.get('archive_days'):
+            from .archive_days import validate_archive_days
+            try:
+                validate_archive_days(chain.get('archive_days'))
+            except (TypeError, ValueError) as exc:
+                raise SyncError(str(exc)) from exc
         ordered = sorted([*ordered, *archived['outcomes'].get(actor, [])], key=lambda row: (row['sequence'], row['id']))
         for row in ordered:
             payload=row['payload'];kind=row['kind']

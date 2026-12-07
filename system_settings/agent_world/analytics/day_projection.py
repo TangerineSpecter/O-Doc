@@ -46,6 +46,9 @@ def project_day(request, owner, day, include_daily):
     for row in facts.wins:
         kills[''][row.identity] = row.count
         kills[row.actor_id][row.identity] = row.count
+    for actor_key, win_count in (facts.archived_wins or {}).items():
+        if win_count:
+            kills[actor_key][f'combat:archive:{actor_key}'] = win_count
     def fishing_for(residents):
         return load_fishing_statistics(owner, start, end, residents, include_daily=include_daily)
 

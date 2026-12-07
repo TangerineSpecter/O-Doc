@@ -1,6 +1,7 @@
 """Load bounded business facts and account-visible stable resident identities."""
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
+from types import SimpleNamespace
 from django.db.models import Exists, OuterRef, Q
 from article.access import get_visible_anthology_queryset
 from article.models import Article
@@ -52,6 +53,7 @@ class Facts:
     journeys: list = field(default_factory=list)
     explorations: list = field(default_factory=list)
     wins: list = field(default_factory=list)
+    archived_wins: dict = field(default_factory=dict)
     departure_ids: set = field(default_factory=set)
     finished_departure_ids: set = field(default_factory=set)
     unknown: set = field(default_factory=set)
@@ -288,6 +290,21 @@ def load_facts(request, owner, start, end, actor='', *, include_daily=False, tim
         facts.unknown.add('部分历史冒险可能缺少真实出发时间；缺失出发事实的探索未计入出发批次。')
     facts.explorations = list(window(finished_explorations(
         Exploration.objects.filter(actor_id__in=relevant_actors), owner), 'ended_at').only('id', 'actor_id'))
+    from ..combat.archive_days import archived_combat_days
+    for actor_id, day_str, entry in archived_combat_days(owner, start, end, actor_ids=relevant_actors):
+        dep_count = int(entry.get('departures') or 0)
+        if dep_count:
+            at = storage_time(datetime.combine(date.fromisoformat(day_str), time.min, SHANGHAI))
+            add(f'exploration:archive:{actor_id}:{day_str}', actor_id, at, 'exploration', count=dep_count)
+        ended_count = int(entry.get('ended') or 0)
+        if ended_count:
+            facts.explorations.extend(SimpleNamespace(actor_id=actor_id) for _ in range(ended_count))
+        win_count = int(entry.get('wins') or 0)
+        if win_count:
+            facts.archived_wins[actor_id] = facts.archived_wins.get(actor_id, 0) + win_count
+        team_win_count = int(entry.get('teamWins') or 0)
+        if team_win_count:
+            facts.archived_wins[''] = facts.archived_wins.get('', 0) + team_win_count
     from .archived_combat import InvalidCombatStatisticsSource
     def occurrence_kills(ids):
         return list(load_combat_kills(owner, actor_ids=ids, start=start, end=end,

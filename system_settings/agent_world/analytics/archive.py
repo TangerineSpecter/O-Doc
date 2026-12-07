@@ -12,7 +12,7 @@ from .day_report import combine
 from .models import ARCHIVE_VERSION as VERSION, ResidentAnalyticsDay, ResidentAnalyticsWork
 
 REFRESH_INTERVAL = timedelta(minutes=10)
-DEFAULT_SEAL_CUTOFF_DAYS = 2
+DEFAULT_SEAL_CUTOFF_DAYS = 1
 
 
 def days_between(first, last):
@@ -43,17 +43,17 @@ def _earliest_open_day_by_owner(owner: str | None = None) -> dict[str, date]:
     from ..combat.models import Exploration
     from ..combat.party_models import AdventureParty
     from ..fishing.models import FishingTrip
-    from ..lottery_models import LotteryRound
     from ..market_models import MarketSession
     from ..travel_models import TravelJourney
 
+    # Multi-day LotteryRounds are intentionally excluded: daily sealing runs independently,
+    # and refresh_settled_lottery_days() updates only ticket settlement counts once a round draws.
     queries = (
         (Exploration.objects.filter(status__in=['preparing', 'active', 'paused', 'settling']), 'created_at'),
         (AdventureParty.objects.exclude(status='completed'), 'created_at'),
         (MarketSession.objects.filter(status='active'), 'created_at'),
         (FishingTrip.objects.filter(ended_at__isnull=True), 'created_at'),
         (TravelJourney.objects.filter(status='active'), 'created_at'),
-        (LotteryRound.objects.filter(settled_at__isnull=True), 'opens_at'),
     )
     earliest: dict[str, date] = {}
     for qs, field in queries:
@@ -67,6 +67,64 @@ def _earliest_open_day_by_owner(owner: str | None = None) -> dict[str, date]:
             if prev is None or day < prev:
                 earliest[owner_id] = day
     return earliest
+
+
+def _lottery_needs_refresh(contribution: dict | None, round_ids: set[str] | None) -> bool:
+    lottery = (contribution or {}).get('lottery')
+    if not isinstance(lottery, dict) or not lottery:
+        return False
+    for entry in lottery.values():
+        if not isinstance(entry, dict):
+            continue
+        if int(entry.get('pendingTickets') or 0) > 0:
+            return True
+        if round_ids and (set(entry.get('roundIds') or ()) & round_ids):
+            return True
+    return False
+
+
+def refresh_settled_lottery_days(*, owner: str | None = None, round_ids=None, dry_run: bool = False) -> dict:
+    """Update only ticket-settlement fields inside sealed days once a multi-day LotteryRound draws."""
+    from ..farm_gate import farm_gate
+    from .day_projection import day_bounds
+    from .lottery_statistics import refresh_lottery_contribution
+
+    target_rounds = {str(r) for r in round_ids if r} if round_ids is not None else None
+    qs = ResidentAnalyticsDay.objects.filter(version=VERSION, sealed=True)
+    if owner is not None:
+        qs = qs.filter(owner_id=owner)
+
+    candidates = [row for row in qs.order_by('day', 'pk') if _lottery_needs_refresh(row.contribution, target_rounds)]
+    refreshed = 0
+    for row in candidates:
+        if not is_valid_day_digest(row):
+            continue
+        start, end = day_bounds(row.day)
+        existing_lottery = (row.contribution or {}).get('lottery') or {}
+        updated_lottery, changed = refresh_lottery_contribution(row.owner_id, start, end, existing_lottery)
+        if not changed:
+            continue
+        if dry_run:
+            refreshed += 1
+            continue
+        with farm_gate(), transaction.atomic():
+            locked_day = ResidentAnalyticsDay.objects.select_for_update().filter(
+                pk=row.pk, sealed=True, version=VERSION,
+            ).first()
+            if not locked_day or not is_valid_day_digest(locked_day):
+                continue
+            locked_lottery = (locked_day.contribution or {}).get('lottery') or {}
+            updated_lottery, changed = refresh_lottery_contribution(locked_day.owner_id, start, end, locked_lottery)
+            if not changed:
+                continue
+            new_contribution = {**locked_day.contribution, 'lottery': updated_lottery}
+            new_digest = canonical_hash([locked_day.version, locked_day.owner_id, locked_day.day.isoformat(), new_contribution])
+            locked_day.contribution = new_contribution
+            locked_day.digest = new_digest
+            locked_day.save(update_fields=['contribution', 'digest'])
+            ResidentAnalyticsWork.objects.filter(pk=locked_day.pk, sealed=True).update(verified_digest=new_digest)
+            refreshed += 1
+    return {'refreshed': refreshed}
 
 
 def seal_eligible_days(*, owner: str | None = None, cutoff_days: int = DEFAULT_SEAL_CUTOFF_DAYS,
@@ -83,7 +141,17 @@ def seal_eligible_days(*, owner: str | None = None, cutoff_days: int = DEFAULT_S
         qs = qs.filter(owner_id=owner)
     candidates = list(qs.order_by('day', 'pk')[:limit])
     if not candidates:
-        return {'sealed': 0, 'skipped_open': 0, 'skipped_invalid': 0, 'cutoff_day': cutoff_day.isoformat()}
+        lottery_res = refresh_settled_lottery_days(owner=owner, dry_run=dry_run)
+        if not dry_run:
+            from ..combat.archive_days import prune_sealed_archive_days
+            prune_sealed_archive_days(owner=owner)
+        return {
+            'sealed': 0,
+            'skipped_open': 0,
+            'skipped_invalid': 0,
+            'lottery_refreshed': lottery_res['refreshed'],
+            'cutoff_day': cutoff_day.isoformat(),
+        }
 
     day_map = ResidentAnalyticsDay.objects.filter(
         pk__in=[row.pk for row in candidates], version=VERSION,
@@ -128,10 +196,15 @@ def seal_eligible_days(*, owner: str | None = None, cutoff_days: int = DEFAULT_S
             locked_work.save(update_fields=['sealed'])
             sealed_count += 1
 
+    lottery_res = refresh_settled_lottery_days(owner=owner, dry_run=dry_run)
+    if not dry_run:
+        from ..combat.archive_days import prune_sealed_archive_days
+        prune_sealed_archive_days(owner=owner)
     return {
         'sealed': sealed_count,
         'skipped_open': skipped_open,
         'skipped_invalid': skipped_invalid,
+        'lottery_refreshed': lottery_res['refreshed'],
         'cutoff_day': cutoff_day.isoformat(),
     }
 

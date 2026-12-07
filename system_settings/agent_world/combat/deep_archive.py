@@ -25,6 +25,7 @@ from .analytics_models import (
     CombatSoloSettlement,
 )
 from .archive import _inventory_stock, append_checkpoint, checkpoint_before_battle
+from .archive_days import build_retiring_archive_days, merge_archive_days, prune_sealed_archive_days
 from .facts import frame_digest
 from .history_snapshot import OPEN
 from .migration_guard import is_protected
@@ -216,14 +217,18 @@ def _run_touched_days(run: Exploration, depart_at, party_bounds: dict, party_day
 def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battles: int,
                         seal_cutoff_days: int, max_parties: int, market_retention_days: int,
                         dry_run: bool, current_now) -> dict:
-    """Compute a party-atomic, checkpoint-anchored, reservation-consistent archive plan for one owner."""
-    recent_day = local_time(current_now).date() - timedelta(days=max(1, int(seal_cutoff_days)))
-    # `recent_day` itself is eligible for sealing (day <= recent_day); only strictly newer days are protected.
-    recent_cutoff = storage_time(datetime.combine(recent_day + timedelta(days=1), time.min, SHANGHAI))
+    """Compute a party-atomic, checkpoint-anchored, reservation-consistent archive plan for one owner.
+
+    Decoupled from daily ResidentAnalyticsDay sealing: retiring runs on unsealed days fold their
+    per-day analytics into CombatIntegrity.archive_days so completed battles can archive immediately
+    while keeping only the latest `keep_battles` completed runs per actor.
+    """
+    today = local_time(current_now).date()
+    recent_day = today - timedelta(days=max(1, int(seal_cutoff_days)))
 
     actor_ids = [p.pk for p in profiles]
     # Transient preparing/settling states skip the actor for this round; active/paused runs are protected
-    # individually while still allowing their strictly older sealed completed history (< anchor_cp) to retire.
+    # individually while still allowing their strictly older completed history (< anchor_cp) to retire.
     transient_busy = set(
         Exploration.objects.filter(owner_id=owner, actor_id__in=actor_ids, status__in=('preparing', 'settling'))
         .values_list('actor_id', flat=True)
@@ -277,7 +282,8 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
         if active:
             protected_run_ids.add(run_id)
 
-    # Sealing gate for candidate runs, parties, and reservations.
+    # Inspect already-sealed days so we only fold unsealed days into CombatIntegrity.archive_days
+    # and skip redundant storage for historical already-sealed days.
     candidate_ids = [r.pk for r in candidate_runs]
     depart_times = dict(
         CombatFact.objects.filter(owner_id=owner, exploration_id__in=candidate_ids, kind='depart')
@@ -311,20 +317,11 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
         enqueue(owner, sorted(unsealed_days))
 
     unsealed_skipped = 0
-    for run in candidate_runs:
-        days = run_days_map[run.pk]
-        if not days or not days.issubset(sealed) or (run.ended_at and run.ended_at >= recent_cutoff):
-            protected_run_ids.add(run.pk)
-            if days and not days.issubset(sealed):
-                unsealed_skipped += 1
 
-    # Protect non-completed, recent, or unsealed parties.
-    base_protected_party_ids: set[str] = set()
-    for p in parties:
-        p_days = party_days.get(p.pk, set())
-        if (p.status != 'completed' or not p.ends_at or p.ends_at >= recent_cutoff
-                or not p_days or not p_days.issubset(sealed)):
-            base_protected_party_ids.add(p.pk)
+    # Protect only non-completed parties; completed parties can retire immediately once all members move on.
+    base_protected_party_ids: set[str] = {
+        p.pk for p in parties if p.status != 'completed' or not p.ends_at
+    }
 
     # Pre-fetch per-actor fact sequence bounds per exploration, checkpoints, and chain boundaries.
     chains_by_actor = {
@@ -347,14 +344,7 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
     ):
         checkpoints_by_actor[aid].append((seq, prev_hash, pk))
 
-    recent_boundary_by_actor: dict[str, int] = {}
     latest_seq_by_actor: dict[str, int | None] = {}
-    for row in (
-        CombatFact.objects.filter(owner_id=owner, actor_id__in=eligible_actors, created_at__lt=recent_cutoff)
-        .values('actor_id')
-        .annotate(m=Max('sequence'))
-    ):
-        recent_boundary_by_actor[row['actor_id']] = row['m'] + 1
     for row in (
         CombatFact.objects.filter(owner_id=owner, actor_id__in=eligible_actors)
         .values('actor_id')
@@ -410,7 +400,7 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
     # Fixed-point closure across parties, reservations, and checkpoint-anchored sequence boundaries.
     protected_party_ids = set(base_protected_party_ids)
     anchor_by_actor: dict[str, tuple[int, str, str] | None] = {a: None for a in eligible_actors}
-    party_order = [p.pk for p in sorted(parties, key=lambda p: (p.ends_at or recent_cutoff, p.pk))]
+    party_order = [p.pk for p in sorted(parties, key=lambda p: (p.ends_at or current_now, p.pk))]
 
     # Protection only grows. Each extra pass adds at least one run or party.
     while True:
@@ -425,7 +415,7 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
         for pid in list(protected_party_ids):
             protected_run_ids.update(members_by_party.get(pid, set()))
 
-        # 2. Reservation closure: protect unsealed/active/referenced reservations and their linked runs/parties.
+        # 2. Reservation closure: protect active/referenced reservations and their linked runs/parties.
         for res in reservations:
             spec = res.snapshot if isinstance(res.snapshot, dict) else {}
             res_party = spec.get('party_id') or ''
@@ -437,12 +427,8 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
                 str(m.get('item_id')) for m in (spec.get('members') or {}).values()
                 if isinstance(m, dict) and m.get('item_id')
             }
-            res_day = res.planning_day.day if res.planning_day_id else None
             must_keep = (
                 res.status not in ('completed', 'cancelled')
-                or res_day is None
-                or res_day > recent_day
-                or res_day not in sealed
                 or bool(res_items & interleaving_item_ids)
                 or (res_party and res_party in protected_party_ids)
                 or bool(res_runs & protected_run_ids)
@@ -472,7 +458,6 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
                     if gap.get('stream_id') == actor and isinstance(gap.get('first_sequence'), int):
                         seq_bounds.append(gap['first_sequence'])
 
-            seq_bounds.append(recent_boundary_by_actor.get(actor, 1))
             if actor in market_bounds:
                 seq_bounds.append(market_bounds[actor])
             latest_seq = latest_seq_by_actor.get(actor)
@@ -548,7 +533,7 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
         and (party_by_run.get(r.pk) is None or party_by_run.get(r.pk) in retire_party_set)
     ]
 
-    # Retiring reservations: completed/cancelled, sealed, older than recent_day, and no surviving linked runs/parties.
+    # Retiring reservations: completed/cancelled, unpinned, and no surviving linked runs/parties.
     retire_reservation_ids: list[str] = []
     for res in reservations:
         spec = res.snapshot if isinstance(res.snapshot, dict) else {}
@@ -561,9 +546,7 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
             str(m.get('item_id')) for m in (spec.get('members') or {}).values()
             if isinstance(m, dict) and m.get('item_id')
         }
-        res_day = res.planning_day.day if res.planning_day_id else None
         if (res.status in ('completed', 'cancelled')
-                and res_day is not None and res_day <= recent_day and res_day in sealed
                 and not (res_items & interleaving_item_ids)
                 and (not res_party or res_party in retire_party_set or res_party not in party_by_id)
                 and not (res_runs & protected_run_ids)):
@@ -585,16 +568,10 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
             EquipmentInstance.objects.filter(owner_id=owner, actor_id=actor)
             .values('id', 'template_id', 'sold', 'updated_at', 'rules')
         )
-        candidates_eq = [
+        eligible_eq = [
             row for row in all_items
             if row['sold'] and row['id'] not in protected_equip
-            and row['updated_at'] is not None and row['updated_at'] < recent_cutoff
         ]
-        if not candidates_eq:
-            continue
-        eq_days = {local_time(row['updated_at']).date() for row in candidates_eq}
-        sealed_eq = sealed_days_for(owner, eq_days)
-        eligible_eq = [row for row in candidates_eq if local_time(row['updated_at']).date() in sealed_eq]
         if not eligible_eq:
             continue
         eligible_ids = {row['id'] for row in eligible_eq}
@@ -618,6 +595,9 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
         'sold_pks_by_actor': sold_pks_by_actor,
         'sold_templates_by_actor': sold_templates_by_actor,
         'runs_by_id': runs_by_id,
+        'depart_times': depart_times,
+        'run_days_map': run_days_map,
+        'today': today,
         'recent_day': recent_day,
         'sealed': sealed,
     }
@@ -677,6 +657,7 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
                 with transaction.atomic():
                     for profile in CombatProfile.objects.select_for_update().filter(pk__in=idle_ids).order_by('pk'):
                         checkpoint_before_battle(profile)
+            prune_sealed_archive_days(owner=owner)
         return {
             'actors_checked': len(profiles),
             'skipped_busy': plan['busy_count'],
@@ -758,9 +739,21 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
                 for outcome in personal_outcomes(content):
                     retired_virtual_outcomes_by_actor.setdefault(outcome['actor_id'], []).append(outcome)
 
-        # 2. Update CombatIntegrity archive prefix boundary & archive_stock, then delete CombatFacts < anchor.
+        # 1b. Fold unsealed-day analytics rollups for retiring explorations BEFORE deleting any source rows.
+        retiring_runs = [plan['runs_by_id'][rid] for rid in retire_run_ids if rid in plan['runs_by_id']]
+        retiring_days_delta = build_retiring_archive_days(
+            owner,
+            retiring_runs,
+            depart_times=plan['depart_times'],
+            run_days_map=plan['run_days_map'],
+            sealed_days=plan['sealed'],
+        )
+        sealed_day_strs = {d.isoformat() for d in plan['sealed']}
+
+        # 2. Update CombatIntegrity archive prefix boundary, archive_stock & archive_days, then delete CombatFacts < anchor.
         facts_deleted = 0
         touched_actors: set[str] = set()
+        updated_days_actors: set[str] = set()
         for actor, anchor in sorted(anchor_by_actor.items()):
             if anchor is None:
                 continue
@@ -793,9 +786,27 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
                         chain.archive_stock = dict(sorted((k, v) for k, v in stock.items() if v))
                     else:
                         chain.archive_stock = _inventory_stock(actor, owner)
-                    chain.save(update_fields=['archive_sequence', 'archive_digest', 'archive_stock'])
+                    update_fields = ['archive_sequence', 'archive_digest', 'archive_stock']
+                    delta = retiring_days_delta.get(actor)
+                    if delta or (isinstance(chain.archive_days, dict) and any(k in sealed_day_strs for k in chain.archive_days)):
+                        merged = merge_archive_days(chain.archive_days, delta or {})
+                        chain.archive_days = {k: v for k, v in merged.items() if k not in sealed_day_strs}
+                        update_fields.append('archive_days')
+                        updated_days_actors.add(actor)
+                    chain.save(update_fields=update_fields)
                     facts_deleted += delete_with_sync_state(CombatFact, fact_pks, cold_domain='combat')
                     touched_actors.add(actor)
+
+        # Also persist archive_days for any retiring actor whose fact_pks was empty (e.g., legacy factless run).
+        for actor, delta in sorted(retiring_days_delta.items()):
+            if actor in updated_days_actors:
+                continue
+            chain = locked_chains.get(actor)
+            if chain is None:
+                continue
+            merged = merge_archive_days(chain.archive_days, delta)
+            chain.archive_days = {k: v for k, v in merged.items() if k not in sealed_day_strs}
+            chain.save(update_fields=['archive_days'])
 
         if retire_listings:
             market = archive_market_details(owner=owner, retention_days=market_retention_days,
@@ -859,15 +870,15 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
             delete_with_sync_state(LifeRevision, res_rev_ids, cold_domain='life')
             delete_with_sync_state(LifeItem, res_item_ids, cold_domain='life')
             reservations_deleted = delete_with_sync_state(AdventureReservation, retire_reservation_ids, cold_domain='combat')
-            # Prune aged sealed planning days that have zero remaining reservations.
+            # Prune past planning days (< today) that have zero remaining reservations.
             used_day_ids = set(
                 AdventureReservation.objects.filter(owner_id=owner).values_list('planning_day_id', flat=True)
             )
             empty_days = [
                 d_pk for d_pk, day in AdventurePlanningDay.objects.filter(
-                    owner_id=owner, day__lte=plan['recent_day'],
+                    owner_id=owner, day__lt=plan['today'],
                 ).values_list('id', 'day')
-                if d_pk not in used_day_ids and day in plan['sealed']
+                if d_pk not in used_day_ids
             ]
             delete_with_sync_state(AdventurePlanningDay, empty_days, cold_domain='combat')
             checkpoint_life()

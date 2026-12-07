@@ -24,9 +24,24 @@ _daily_thread = None
 _analytics_thread = None
 _archive_thread = None
 _stop = threading.Event()
+_archive_cond = threading.Condition()
+_archive_pending_phases: set[str] = set()
 _WORKER_RETRY_SECONDS = 60
 _ARCHIVE_INTERVAL_SECONDS = 1800
+_ARCHIVE_DEBOUNCE_SECONDS = 3
 logger = logging.getLogger(__name__)
+
+
+def request_archive_wake(phases: tuple[str, ...] = ('combat', 'fishing')) -> None:
+    """Wake the background archive thread after a battle or fishing trip settles (debounced, non-blocking)."""
+    if not (_archive_thread and _archive_thread.is_alive()):
+        return
+    valid = {p for p in phases if p in ('combat', 'fishing')}
+    if not valid:
+        return
+    with _archive_cond:
+        _archive_pending_phases.update(valid)
+        _archive_cond.notify()
 
 
 def advance_world_months() -> None:
@@ -160,19 +175,58 @@ def _archive_loop() -> None:
 
     if _stop.wait(max(30, get_scheduler_initial_delay_seconds())):
         return
+    next_full_at = time.monotonic()
     while not _stop.is_set():
+        now = time.monotonic()
+        pending: tuple[str, ...] = ()
+        run_full = now >= next_full_at
+        if not run_full:
+            with _archive_cond:
+                if not _archive_pending_phases and not _stop.is_set():
+                    wait_seconds = max(0.1, next_full_at - time.monotonic())
+                    _archive_cond.wait(timeout=wait_seconds)
+                if _stop.is_set():
+                    return
+                if _archive_pending_phases:
+                    pending = tuple(sorted(_archive_pending_phases))
+                    _archive_pending_phases.clear()
+            if pending and not _stop.is_set():
+                # Brief debounce coalesces simultaneous party-member completions into one pass.
+                if _stop.wait(_ARCHIVE_DEBOUNCE_SECONDS):
+                    return
+                with _archive_cond:
+                    if _archive_pending_phases:
+                        pending = tuple(sorted(set(pending) | _archive_pending_phases))
+                        _archive_pending_phases.clear()
+            if time.monotonic() >= next_full_at:
+                run_full = True
+        if not run_full and not pending:
+            continue
+
         close_old_connections()
         try:
             if archive_enabled():
-                summary = run_maintenance_cycle(batch_size=10000, token_max_days=5)
-                logger.info('后台数据归档维护完成: %s', summary)
+                if run_full:
+                    with _archive_cond:
+                        _archive_pending_phases.clear()
+                    summary = run_maintenance_cycle(batch_size=10000, token_max_days=5)
+                    logger.info('后台数据归档维护完成: %s', summary)
+                    next_full_at = time.monotonic() + _ARCHIVE_INTERVAL_SECONDS
+                else:
+                    summary = run_maintenance_cycle(phases=pending, batch_size=5000)
+                    logger.info('活动结束即时归档完成(%s): %s', ','.join(pending), summary)
+            elif run_full:
+                next_full_at = time.monotonic() + _ARCHIVE_INTERVAL_SECONDS
         except (OperationalError, ProgrammingError):
             logger.debug('归档维护暂不可用，将重试', exc_info=True)
+            if run_full:
+                next_full_at = time.monotonic() + _ARCHIVE_INTERVAL_SECONDS
         except Exception:
             logger.exception('后台数据归档维护失败，将在下个周期重试')
+            if run_full:
+                next_full_at = time.monotonic() + _ARCHIVE_INTERVAL_SECONDS
         finally:
             close_old_connections()
-        _stop.wait(_ARCHIVE_INTERVAL_SECONDS)
 
 
 def _supervise_loop(target, label: str) -> None:
@@ -227,6 +281,8 @@ def start_world_worker() -> None:
 def stop_world_worker() -> None:
     with _start_lock:
         _stop.set()
+        with _archive_cond:
+            _archive_cond.notify_all()
         threads = (_thread, _daily_thread, _analytics_thread, _archive_thread)
     for thread in threads:
         if thread and thread.is_alive():

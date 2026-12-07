@@ -263,6 +263,8 @@ def finish(identity: str, reason: str, *, cancelled: bool = False) -> FishingTri
     if item:
         revise(item, reason, status='cancelled' if cancelled else 'completed',
             record_id=trip.record_id, result={'reason': report, 'fishing_trip_id': trip.pk})
+    from ..worker import request_archive_wake
+    transaction.on_commit(lambda: request_archive_wake(('fishing',)))
     return trip
 
 

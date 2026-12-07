@@ -146,6 +146,8 @@ class CombatIntegrity(models.Model):
     archive_sequence = models.PositiveBigIntegerField(default=0)
     archive_digest = models.CharField(max_length=64, blank=True, default='')
     archive_stock = models.JSONField(default=dict, blank=True)
+    # 暂存未封账日期已归档探索的战斗日汇总（随每日封账自动裁剪），使战斗结束即可归档而不依赖每日封账。
+    archive_days = models.JSONField(default=dict, blank=True)
 
 
 class CombatRuntime(models.Model):

@@ -161,11 +161,11 @@ class CombatDeepArchiveTests(TransactionTestCase):
 
         before_profile = profile_view('combat-owner', self.agent)
 
-        # Before sealing, nothing is retired.
-        blocked = archive_combat_history(owner='combat-owner', keep_battles=3, seal_cutoff_days=2,
+        # Even before daily sealing, combat archiving is decoupled and immediately eligible to retire runs 1..3.
+        preview = archive_combat_history(owner='combat-owner', keep_battles=3, seal_cutoff_days=2,
                                          now=self.now, dry_run=True)
-        self.assertEqual(blocked['runs_retired'], 0)
-        self.assertEqual(blocked['unsealed_skipped'], 3)
+        self.assertEqual(preview['runs_retired'], 3)
+        self.assertEqual(preview['unsealed_skipped'], 0)
 
         for day in days:
             self._seal_day(day)
@@ -389,3 +389,81 @@ class CombatDeepArchiveTests(TransactionTestCase):
         self.assertFalse(AdventureParty.objects.filter(pk='party-1').exists())
         self.assertFalse(Exploration.objects.filter(pk='run-1').exists())
         self.assertFalse(Exploration.objects.filter(pk='tm-run-1').exists())
+
+    def test_unsealed_same_day_combat_archives_immediately_preserving_exact_analytics_until_sealed(self):
+        """Retiring unsealed same-day combat folds exact stats into CombatIntegrity.archive_days and prunes on seal."""
+        from django.contrib.auth import get_user_model
+        from types import SimpleNamespace
+        from user.models import UserProfile
+        from ..analytics.archive import seal_eligible_days
+        from ..analytics.archive_worker import process_one
+        from ..analytics.day_projection import project_day
+        from ..analytics.models import ResidentAnalyticsWork
+        from .archive_days import validate_archive_days
+
+        User = get_user_model()
+        user = User.objects.create_user(username='combat_imm_admin', password='pw')
+        UserProfile.objects.update_or_create(user=user, defaults={'userid': 'combat-owner'})
+
+        sample_rules = {'slot': 'weapon', 'grip': 'one_handed', 'jobs': ['adventurer'], 'required_level': 1}
+        EquipmentInstance.objects.filter(actor_id=self.agent.pk).update(rules=sample_rules)
+
+        # Two completed runs on the same unsealed day (yesterday, unsealed) with a checkpoint between them.
+        run1, target_day = self._create_completed_run(101, days_ago=1, monster_id='monster.slime', killed=True)
+        with transaction.atomic():
+            cp = append_checkpoint(self.profile)
+        self.assertIsNotNone(cp)
+        CombatFact.objects.filter(pk=cp.pk).update(created_at=run1.ended_at + timedelta(minutes=1))
+
+        run2, _ = self._create_completed_run(102, days_ago=1, monster_id='monster.wolf', killed=True)
+        CombatFact.objects.filter(exploration_id=run2.pk).update(created_at=run1.ended_at + timedelta(minutes=5))
+        Exploration.objects.filter(pk=run2.pk).update(
+            created_at=run1.ended_at + timedelta(minutes=5),
+            ended_at=run1.ended_at + timedelta(minutes=35),
+        )
+        AdventureParty.objects.filter(pk='party-102').update(
+            created_at=run1.ended_at + timedelta(minutes=5),
+            ends_at=run1.ended_at + timedelta(minutes=35),
+        )
+        CombatEncounter.objects.filter(exploration_id=run2.pk).update(
+            started_at=run1.ended_at + timedelta(minutes=5),
+            ended_at=run1.ended_at + timedelta(minutes=20),
+        )
+
+        req = SimpleNamespace(user=user)
+        before_day = project_day(req, 'combat-owner', target_day, include_daily=True)
+
+        # Archive immediately WITHOUT sealing target_day first (keep latest 1 battle = run2, retire run1).
+        res = archive_combat_history(owner='combat-owner', keep_battles=1, now=self.now)
+        self.assertNotIn('archive_blocked', res)
+        self.assertEqual(res['runs_retired'], 1)
+        self.assertFalse(Exploration.objects.filter(pk=run1.pk).exists())
+        self.assertTrue(Exploration.objects.filter(pk=run2.pk).exists())
+
+        chain = CombatIntegrity.objects.get(pk=self.agent.pk)
+        self.assertIn(target_day.isoformat(), chain.archive_days)
+        validate_archive_days(chain.archive_days)
+
+        # Day projection after archiving run1 matches pre-archive projection identically!
+        after_day = project_day(req, 'combat-owner', target_day, include_daily=True)
+        self.assertEqual(after_day['combat'][self.agent.pk]['explorations'], before_day['combat'][self.agent.pk]['explorations'])
+        self.assertEqual(after_day['combat'][self.agent.pk]['kills'], before_day['combat'][self.agent.pk]['kills'])
+        self.assertEqual(after_day['combat'][self.agent.pk]['experience'], before_day['combat'][self.agent.pk]['experience'])
+        self.assertEqual(after_day['combat'][self.agent.pk]['monsters'], before_day['combat'][self.agent.pk]['monsters'])
+        self.assertEqual(after_day['outcomes']['explorations'], before_day['outcomes']['explorations'])
+        self.assertEqual(after_day['wins'], before_day['wins'])
+
+        # Once target_day is computed & sealed, CombatIntegrity.archive_days automatically prunes target_day.
+        ResidentAnalyticsWork.objects.filter(owner_id='combat-owner', day=target_day).update(
+            dirty=True, sealed=False, after=self.now - timedelta(seconds=5),
+        )
+        for _ in range(10):
+            if not process_one():
+                break
+        sealed_res = seal_eligible_days(owner='combat-owner', cutoff_days=1, now=self.now)
+        self.assertEqual(sealed_res['sealed'], 1)
+        chain.refresh_from_db()
+        self.assertNotIn(target_day.isoformat(), chain.archive_days)
+
+        with self.assertRaises(ValueError):
+            validate_archive_days({'not-a-date': {}})
