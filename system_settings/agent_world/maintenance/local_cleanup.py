@@ -8,6 +8,7 @@ from ..combat.models import CombatRuntime, EquipmentInstance, Exploration
 from ..combat.party_models import AdventureParty
 from ..life_time import SHANGHAI, local_time, storage_time
 from ..market_plan_models import MarketDispositionTask, MarketNoBuy, MarketTick
+from ..market_sync import refresh_restored_checkpoints as refresh_market_checkpoints
 from .sync_state_prune import delete_with_sync_state
 
 
@@ -55,8 +56,8 @@ def cleanup_local_tables(*, retention_days: int = 7, max_rows: int = 20000,
         .values_list('id', flat=True)[:max_rows]
     )
 
-    # 4. Orphan MarketNoBuy rows whose EquipmentInstance was pruned (synced table, use delete_with_sync_state)
-    live_equip = EquipmentInstance.objects.filter(pk=OuterRef('equipment_id'))
+    # 4. Stale MarketNoBuy rows whose EquipmentInstance was pruned OR already sold (matches market_sync.py:175).
+    live_equip = EquipmentInstance.objects.filter(pk=OuterRef('equipment_id'), sold=False)
     nobuy_pks = list(
         MarketNoBuy.objects.annotate(_has_equip=Exists(live_equip))
         .filter(_has_equip=False)
@@ -78,6 +79,8 @@ def cleanup_local_tables(*, retention_days: int = 7, max_rows: int = 20000,
         disp_deleted = _batch_delete(MarketDispositionTask, disp_pks)
         runtime_deleted = _batch_delete(CombatRuntime, runtime_pks)
         nobuy_deleted = delete_with_sync_state(MarketNoBuy, nobuy_pks)
+        if nobuy_deleted:
+            refresh_market_checkpoints()
 
     perf_ok = False
     try:

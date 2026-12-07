@@ -68,6 +68,7 @@ def _run_loop(stop):
     retry_rebuild_after_progress = False
     next_cycle_at = time.monotonic() + INTERVAL_SECONDS
     next_rebuild_at = 0.0
+    next_cleanup_retry_at = 0.0
     while not stop.is_set():
         # While a large backlog is draining, revisit the beginning at least
         # every five minutes so newly completed IDs before the cursor are not
@@ -102,21 +103,25 @@ def _run_loop(stop):
             solo_cursor = solo['next_after'] if solo['has_more'] else ''
             more = result['has_more'] or solo['has_more']
             if not more:
+                from utils.sync_policy import SyncError
                 from .retention_cleanup import cleanup_batch
                 from .retention_policy import InvalidRetentionWindow
                 from ..maintenance.policy import load_policy
                 policy = load_policy()
-                try:
-                    cleaned = cleanup_batch(keep_battles=policy.combat_keep_battles)
-                except InvalidRetentionWindow as exc:
-                    logger.warning('%s', exc)
-                    cleaned = None
-                except ValueError as exc:
-                    if policy.enabled:
-                        logger.debug('深度归档启用后跳过旧回合清理校验：%s', exc)
+                cleaned = None
+                if not policy.enabled or now >= next_cleanup_retry_at:
+                    try:
+                        cleaned = cleanup_batch(keep_battles=policy.combat_keep_battles)
+                    except InvalidRetentionWindow as exc:
+                        logger.warning('%s', exc)
                         cleaned = None
-                    else:
-                        raise
+                    except (ValueError, SyncError) as exc:
+                        if policy.enabled:
+                            logger.warning('深度归档启用期间跳过旧回合全库校验清理（稍后重试）：%s', exc)
+                            next_cleanup_retry_at = time.monotonic() + REBUILD_INTERVAL_SECONDS
+                            cleaned = None
+                        else:
+                            raise
                 if cleaned and cleaned['blocked']:
                     logger.warning('仍有未核对的已结束战斗，暂停全部回合清理：%s', cleaned['backlog'])
                 elif cleaned and cleaned['cleaned']:

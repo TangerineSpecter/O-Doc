@@ -16,13 +16,14 @@ from user.models import UserProfile
 from ..analytics.archive import identity as analytics_identity
 from ..analytics.models import ARCHIVE_VERSION, ResidentAnalyticsDay, ResidentAnalyticsWork
 from ..analytics.views import AnalyticsLedgerView
-from ..combat.models import CombatRuntime
+from ..combat.models import CombatRuntime, EquipmentInstance
 from ..execution import resident_stamina
 from ..farm_models import AgentFarm, FarmOperation
 from ..life_models import LifeCycle, LifeInterleavingState, LifeItem, LifeRevision
 from ..life_time import SHANGHAI, local_time, storage_time
-from ..market_models import MarketListing, MarketSession, MarketTransaction
-from ..market_plan_models import MarketDispositionTask, MarketTick
+from ..market_models import MarketBatch, MarketConfig, MarketListing, MarketSession, MarketTransaction
+from ..market_plan_models import MarketDispositionTask, MarketGoal, MarketNoBuy, MarketPlan, MarketTick
+from ..market_sync import reconcile_market, refresh_restored_checkpoints as refresh_market_checkpoints
 from ..models import WorldLedger
 from .detail_archive import (
     archive_farm_operations,
@@ -369,3 +370,104 @@ class MaintenanceArchiveTests(TransactionTestCase):
         self.assertIn('APPLY', out2.getvalue())
         self.assertFalse(SyncEntityState.objects.filter(object_pk='wa-old').exists())
         self.assertTrue(SyncEntityState.objects.filter(pk=permanent.pk).exists())
+
+    def test_market_archive_retires_expired_batches_trims_fishing_batch_keys_orphan_txs_plans_and_sold_nobuy(self):
+        MarketConfig.objects.create(id='maint-owner', slot_count=8, seed='seed-1')
+        s_old = MarketSession.objects.create(
+            id='ms-batch-old', owner_id='maint-owner', actor_id=self.agent.pk, actor_name=self.agent.name,
+            status='closed', created_at=self.old_at, expires_at=self.old_at + timedelta(hours=1), ended_at=self.old_at,
+        )
+        s_fish = MarketSession.objects.create(
+            id='ms-batch-fish', owner_id='maint-owner', actor_id=self.agent.pk, actor_name=self.agent.name,
+            status='closed', created_at=self.old_at, expires_at=self.old_at + timedelta(hours=1), ended_at=self.old_at,
+        )
+        tx_old_shop = MarketTransaction.objects.create(
+            id='tx-old-shop', owner_id='maint-owner', session=s_old, actor_id=self.agent.pk, actor_name=self.agent.name,
+            operation={'kind': 'buy_shop', 'batch_id': 'batch-old', 'slot_id': 's1'},
+            result={'sku': 'seed.wheat', 'quantity': 2, 'total': '4.00'},
+            created_at=self.old_at,
+        )
+        tx_fish_bait = MarketTransaction.objects.create(
+            id='tx-fish-bait', owner_id='maint-owner', session=s_fish, actor_id=self.agent.pk, actor_name=self.agent.name,
+            operation={'kind': 'buy_shop', 'batch_id': 'batch-fish-old', 'slot_id': 'bait-1'},
+            result={'fishing_sku': 'bait.worm', 'quantity': 3, 'total': '6.00'},
+            created_at=self.old_at,
+        )
+        tx_mixed_seed = MarketTransaction.objects.create(
+            id='tx-mixed-seed', owner_id='maint-owner', session=s_old, actor_id=self.agent.pk, actor_name=self.agent.name,
+            operation={'kind': 'buy_shop', 'batch_id': 'batch-fish-old', 'slot_id': 's2'},
+            result={'sku': 'seed.corn', 'quantity': 1, 'total': '2.00'},
+            created_at=self.old_at,
+        )
+        tx_orphan = MarketTransaction.objects.create(
+            id='tx-orphan-list', owner_id='maint-owner', session=s_old, actor_id=self.agent.pk, actor_name=self.agent.name,
+            operation={'kind': 'buy_listing', 'listing_id': 'deleted-listing-pre-v176'},
+            result={'quantity': 1, 'total': '10.00'},
+            created_at=self.old_at,
+        )
+        MarketBatch.objects.create(
+            id='batch-old', owner_id='maint-owner',
+            starts_at=self.old_at, expires_at=self.old_at + timedelta(hours=1),
+            feed_price=Decimal('1.00'), purchase_keys=[tx_old_shop.pk],
+        )
+        MarketBatch.objects.create(
+            id='batch-fish-old', owner_id='maint-owner',
+            starts_at=self.old_at + timedelta(hours=1), expires_at=self.old_at + timedelta(hours=2),
+            feed_price=Decimal('1.00'),
+            supplies=[{'id': 'bait-1', 'sku': 'bait.worm'}],
+            purchase_keys=[tx_fish_bait.pk, tx_mixed_seed.pk],
+        )
+        old_plan = MarketPlan.objects.create(
+            id='mp-old', owner_id='maint-owner', actor_id=self.agent.pk, plan_date=self.old_day,
+        )
+        MarketGoal.objects.create(
+            id='mg-old', owner_id='maint-owner', actor_id=self.agent.pk, plan=old_plan, kind='shop', sku='seed.wheat',
+        )
+        recent_plan = MarketPlan.objects.create(
+            id='mp-recent', owner_id='maint-owner', actor_id=self.agent.pk, plan_date=self.recent_day,
+        )
+        MarketGoal.objects.create(
+            id='mg-recent', owner_id='maint-owner', actor_id=self.agent.pk, plan=recent_plan, kind='shop', sku='seed.wheat',
+        )
+        sample_rules = {'slot': 'weapon', 'grip': 'one_handed', 'jobs': ['adventurer'], 'required_level': 1}
+        eq_live = EquipmentInstance.objects.create(
+            id='eq-live', owner_id='maint-owner', actor_id=self.agent.pk, catalog_id='combat-test',
+            template_id='tpl.sword', snapshot={'slot': 'weapon', 'name': '铁剑'}, rules=sample_rules, sold=False,
+        )
+        eq_sold = EquipmentInstance.objects.create(
+            id='eq-sold', owner_id='maint-owner', actor_id=self.agent.pk, catalog_id='combat-test',
+            template_id='tpl.shield', snapshot={'slot': 'offhand', 'name': '旧盾'}, rules=sample_rules, sold=True,
+        )
+        MarketNoBuy.objects.create(
+            id='nb-live', owner_id='maint-owner', actor_id=self.agent.pk, equipment_id=eq_live.pk,
+        )
+        MarketNoBuy.objects.create(
+            id='nb-sold', owner_id='maint-owner', actor_id=self.agent.pk, equipment_id=eq_sold.pk,
+        )
+        refresh_market_checkpoints()
+
+        mres = archive_market_details(owner='maint-owner', retention_days=14, now=self.now)
+        self.assertEqual(mres['batches_deleted'], 1)
+        self.assertEqual(mres['transactions_deleted'], 3)
+        self.assertEqual(mres['sessions_deleted'], 1)
+        self.assertEqual(mres['plans_deleted'], 1)
+        self.assertEqual(mres['goals_deleted'], 1)
+        self.assertFalse(MarketBatch.objects.filter(pk='batch-old').exists())
+        self.assertTrue(MarketBatch.objects.filter(pk='batch-fish-old').exists())
+        self.assertEqual(MarketBatch.objects.get(pk='batch-fish-old').purchase_keys, [tx_fish_bait.pk])
+        self.assertFalse(MarketTransaction.objects.filter(pk__in=[tx_old_shop.pk, tx_mixed_seed.pk, tx_orphan.pk]).exists())
+        self.assertTrue(MarketTransaction.objects.filter(pk=tx_fish_bait.pk).exists())
+        self.assertFalse(MarketSession.objects.filter(pk=s_old.pk).exists())
+        self.assertTrue(MarketSession.objects.filter(pk=s_fish.pk).exists())
+        self.assertFalse(MarketPlan.objects.filter(pk=old_plan.pk).exists())
+        self.assertFalse(MarketGoal.objects.filter(pk='mg-old').exists())
+        self.assertTrue(MarketPlan.objects.filter(pk=recent_plan.pk).exists())
+        self.assertTrue(MarketGoal.objects.filter(pk='mg-recent').exists())
+
+        lres = cleanup_local_tables(retention_days=7, now=self.now)
+        self.assertEqual(lres['orphan_no_buy_deleted'], 1)
+        self.assertTrue(MarketNoBuy.objects.filter(pk='nb-live').exists())
+        self.assertFalse(MarketNoBuy.objects.filter(pk='nb-sold').exists())
+
+        # Post-archive market integrity and cross-table references strictly pass reconcile_market().
+        reconcile_market()

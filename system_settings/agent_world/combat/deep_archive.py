@@ -45,12 +45,61 @@ from .stock_validation import stock_changes
 logger = logging.getLogger(__name__)
 
 
-def _validate_archive_snapshot() -> None:
-    from .retention_cleanup import _snapshot
-    from .sync import metadata, validate_source
+def _validate_archive_snapshot(owner: str | None = None, actors: set[str] | None = None) -> None:
+    """Fast per-actor chain, frame, and party referential integrity verification (avoids 400k-row full serialization)."""
+    from .history_snapshot import verify_chain
+    from .party_models import AdventureMember
+    from .retention_segments import verify_personal
 
-    data = _snapshot()
-    validate_source(data, metadata(data))
+    if not actors:
+        return
+    chains = {c.pk: c for c in CombatIntegrity.objects.filter(pk__in=actors)}
+    # Load any surviving retention-compacted personal_ranges for these actors so verify_personal succeeds when gaps exist.
+    ranges_by_actor: dict[str, list[dict]] = {}
+    for model in (CombatPartySettlement, CombatSoloSettlement):
+        qs = model.objects.filter(content__has_key='archive')
+        if owner is not None:
+            qs = qs.filter(owner_id=owner)
+        for content in qs.values_list('content', flat=True):
+            for gap in ((content or {}).get('archive') or {}).get('personal_ranges') or []:
+                aid = gap.get('stream_id')
+                if aid in actors:
+                    ranges_by_actor.setdefault(aid, []).append(gap)
+
+    live_runs = set(
+        Exploration.objects.filter(actor_id__in=actors).values_list('pk', flat=True)
+    )
+    for actor in sorted(actors):
+        chain = chains.get(actor)
+        if chain is None:
+            continue
+        ordered = list(
+            CombatFact.objects.filter(actor_id=actor).order_by('sequence').values(
+                'id', 'actor_id', 'owner_id', 'sequence', 'kind', 'exploration_id',
+                'elapsed_seconds', 'payload', 'previous_hash', 'digest',
+            )
+        )
+        chain_dict = {
+            'head': chain.head,
+            'digest': chain.digest,
+            'owner_id': chain.owner_id,
+            'archive_sequence': chain.archive_sequence,
+            'archive_digest': chain.archive_digest or '',
+        }
+        try:
+            gaps = ranges_by_actor.get(actor, [])
+            if gaps:
+                verify_personal(ordered, chain_dict, actor=actor, owner=chain.owner_id, ranges=gaps)
+            else:
+                verify_chain(ordered, chain_dict, actor, chain.owner_id)
+        except ValueError as exc:
+            raise SyncError(f'归档后战斗事实链校验失败：{exc}') from exc
+        if any(row['exploration_id'] and row['exploration_id'] not in live_runs for row in ordered):
+            raise SyncError('归档后战斗事实引用了已删除的探索')
+        if chain.frame != frame_digest(actor):
+            raise SyncError('归档后战斗状态指纹不一致')
+    if AdventureMember.objects.filter(actor_id__in=actors).exclude(exploration_id__in=live_runs).exists():
+        raise SyncError('归档后组队成员缺少对应个人探索')
 
 
 def normalize_discoveries(raw) -> dict[str, list[str]]:
@@ -458,12 +507,16 @@ def _plan_owner_archive(owner: str, profiles: list[CombatProfile], *, keep_battl
         if len(protected_run_ids) != prev_run_count or len(protected_party_ids) != prev_party_count:
             continue
         cutoffs = {actor: anchor[0] for actor, anchor in anchor_by_actor.items() if anchor is not None}
-        affected = {lid: facts for lid, facts in transfers_by_listing.items()
-                    if any(sequence < cutoffs.get(actor, 0) for actor, sequence, _, _ in facts)}
-        paired = {lid for lid, facts in affected.items()
-                  if len(facts) == 2 and {fact[2] for fact in facts} == {'gear_trade_in', 'gear_trade_out'}
-                  and facts[0][3] and facts[0][3] == facts[1][3]
-                  and all(sequence < cutoffs.get(actor, 0) for actor, sequence, _, _ in facts)}
+        affected = {
+            lid: facts for lid, facts in transfers_by_listing.items()
+            if len(facts) == 2 and {fact[2] for fact in facts} == {'gear_trade_in', 'gear_trade_out'}
+            and facts[0][3] and facts[0][3] == facts[1][3]
+            and any(sequence < cutoffs.get(actor, 0) for actor, sequence, _, _ in facts)
+        }
+        paired = {
+            lid for lid, facts in affected.items()
+            if all(sequence < cutoffs.get(actor, 0) for actor, sequence, _, _ in facts)
+        }
         retire_listings = set(archive_market_details(
             owner=owner, retention_days=market_retention_days, now=current_now,
             dry_run=True, listing_ids=paired, prefix_cutoffs=cutoffs,
@@ -638,8 +691,6 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
                 'skipped_busy': plan['busy_count'] + len(eligible_actor_ids),
                 'unsealed_skipped': plan['unsealed_skipped'],
             }
-
-        _validate_archive_snapshot()
 
         # 1. Persist discoveries BEFORE deleting any source rows.
         enc_by_actor: dict[str, set[str]] = {}
@@ -830,7 +881,7 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
             if actor in sold_touched_actors and profile is not None:
                 append_checkpoint(profile, force=True)
 
-        _validate_archive_snapshot()
+        _validate_archive_snapshot(owner, touched_actors)
         return {
             'actors_checked': len(profiles),
             'runs_retired': runs_retired,

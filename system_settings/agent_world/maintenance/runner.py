@@ -85,14 +85,14 @@ def run_maintenance_cycle(*, phases: tuple[str, ...] | list[str] | None = None,
 
     if 'fishing' in selected:
         try:
-            results['fishing'] = archive_fishing_history(owner=owner, max_trips=min(100, batch_size), dry_run=dry_run)
+            results['fishing'] = archive_fishing_history(owner=owner, max_trips=min(2000, batch_size), dry_run=dry_run)
         except (SyncError, ValueError) as exc:
             logger.warning('钓鱼归档校验失败，已保留明细：%s', exc)
             results['fishing'] = {'archive_blocked': True, 'reason': str(exc)}
 
     market_result = None
     if 'details' in selected:
-        # Run market pruning after combat so retired combat facts unlock aged closed equipment listings/trades.
+        # Run market pruning after combat so retired combat facts unlock aged equipment/shop/potion trades in one round.
         market_result = archive_market_details(
             owner=owner, retention_days=cfg.world_detail_days,
             max_rows=batch_size, dry_run=dry_run, now=current_now,

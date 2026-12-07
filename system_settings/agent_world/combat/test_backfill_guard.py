@@ -265,6 +265,33 @@ class CombatBackfillGuardTests(SimpleTestCase):
         self.assertEqual([call.kwargs['after'] for call in batch.call_args_list], ['', ''])
         self.assertEqual(stop.waits, [ERROR_RETRY_SECONDS, INTERVAL_SECONDS])
 
+    def test_automatic_daily_backs_off_cleanup_batch_sync_error_when_archive_enabled(self):
+        from utils.sync_policy import SyncError
+        from .party_daily_automatic import INTERVAL_SECONDS, run_loop
+
+        class StopAfterTwoWaits:
+            def __init__(self): self.waits = []
+            def is_set(self): return len(self.waits) >= 2
+            def wait(self, seconds): self.waits.append(seconds)
+
+        stop = StopAfterTwoWaits()
+        done_page = {'next_after': '', 'has_more': False, 'created': 0, 'failures': []}
+        with patch.dict(os.environ, {PROTECTION_ENV: '0', 'ODOC_COMBAT_DAILY_AUTO': '1'}), \
+             patch('system_settings.agent_world.combat.party_daily_automatic.automatic_batch', return_value=done_page), \
+             patch('system_settings.agent_world.combat.party_daily_automatic.automatic_solo_batch', return_value=done_page), \
+             patch('system_settings.agent_world.combat.retention_cleanup.cleanup_batch',
+                   side_effect=SyncError('战斗体力消费来源缺失')) as cleanup, \
+             patch('system_settings.agent_world.combat.archived_daily_rebuild.automatic_batch',
+                   return_value={'rebuilt': 0, 'failures': [], 'next_after': '', 'has_more': False}), \
+             patch('system_settings.agent_world.combat.party_daily_automatic.close_old_connections'), \
+             patch('system_settings.agent_world.combat.party_daily_automatic.time.monotonic',
+                   side_effect=[0, 0, 10, 10, 100, 100, 100]), \
+             self.assertLogs('system_settings.agent_world.combat.party_daily_automatic', level='WARNING'):
+            run_loop(stop)
+        # cleanup_batch SyncError backs off for REBUILD_INTERVAL_SECONDS instead of hammering farm_gate every 30s.
+        self.assertEqual(cleanup.call_count, 1)
+        self.assertEqual(stop.waits, [INTERVAL_SECONDS, INTERVAL_SECONDS])
+
     def test_automatic_daily_revisits_new_low_ids_during_a_long_backlog(self):
         from .party_daily_automatic import run_loop
 

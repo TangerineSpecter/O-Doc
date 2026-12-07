@@ -279,6 +279,27 @@ class FishingDailyTests(TestCase):
             self.assertEqual(set(FishingTripDay.objects.values_list('trip_id', flat=True)), {first.pk, second.pk})
             self.assertEqual(FishingEvent.objects.count(), expected_event_count)
 
+    def test_archive_fishing_history_self_heals_orphaned_trip_missing_life_item(self):
+        from ..life_models import LifeItem
+        from .archive import archive_fishing_history
+        from .models import FishingTrip
+        from .sync import database_data
+
+        trip = self.finished_trip()
+        with patch.dict(os.environ, {PROTECTION_ENV: '1'}):
+            backfill('admin', trip.pk)
+        # Simulate pre-v1.7.6 LifeItem pruning leaving an orphaned closed trip.
+        LifeItem.objects.filter(pk=trip.life_item_id).delete()
+        with self.assertRaisesMessage(SyncError, '出钓缺少对应居民日程'):
+            validate_source(database_data(), check_digest=False)
+
+        with patch.dict(os.environ, {PROTECTION_ENV: '0'}):
+            res = archive_fishing_history(owner='admin')
+        self.assertEqual(res['trips_archived'], 1)
+        self.assertGreater(res['events_deleted'], 0)
+        self.assertFalse(FishingTrip.objects.filter(pk=trip.pk).exists())
+        validate_source(database_data())
+
     def test_fake_webdav_publish_and_repeated_restore_preserve_daily_counts(self):
         from system_settings.tests import MemoryStorageClient
         from utils.sync_manager import SyncManager

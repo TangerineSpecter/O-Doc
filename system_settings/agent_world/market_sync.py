@@ -130,18 +130,22 @@ def reconcile_market() -> None:
                         or not seller_profile or gear.pk in seller_profile.loadout.values()):
                     raise SyncError('在售冒险装备已穿戴、转移或不可交易')
             elif listing.status == 'sold':
+                from .combat.models import CombatIntegrity
                 bought = MarketTransaction.objects.filter(owner_id=listing.owner_id,
                     operation__kind='buy_listing', operation__listing_id=listing.pk).order_by('-created_at').first()
-                if (not bought or bought.result.get('equipment_id') != gear.pk
-                        or bought.result.get('seller_id') != listing.seller_id
-                        or not CombatFact.objects.filter(owner_id=listing.owner_id,
-                            actor_id=bought.actor_id, kind='gear_trade_in',
-                            payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
-                            payload__listing_id=listing.pk, payload__seller_id=listing.seller_id).exists()
-                        or not CombatFact.objects.filter(owner_id=listing.owner_id,
-                            actor_id=listing.seller_id, kind='gear_trade_out',
-                            payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
-                            payload__listing_id=listing.pk, payload__buyer_id=bought.actor_id).exists()):
+                if not bought or bought.result.get('equipment_id') != gear.pk or bought.result.get('seller_id') != listing.seller_id:
+                    raise SyncError('冒险装备挂牌成交缺少归属转移')
+                buyer_archived = CombatIntegrity.objects.filter(pk=bought.actor_id, archive_sequence__gt=0).exists()
+                seller_archived = CombatIntegrity.objects.filter(pk=listing.seller_id, archive_sequence__gt=0).exists()
+                has_in = buyer_archived or CombatFact.objects.filter(owner_id=listing.owner_id,
+                    actor_id=bought.actor_id, kind='gear_trade_in',
+                    payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
+                    payload__listing_id=listing.pk, payload__seller_id=listing.seller_id).exists()
+                has_out = seller_archived or CombatFact.objects.filter(owner_id=listing.owner_id,
+                    actor_id=listing.seller_id, kind='gear_trade_out',
+                    payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
+                    payload__listing_id=listing.pk, payload__buyer_id=bought.actor_id).exists()
+                if not has_in or not has_out:
                     raise SyncError('冒险装备挂牌成交缺少归属转移')
             elif listing.status == 'withdrawn':
                 # Validate the historical return; the seller may have traded it again since.

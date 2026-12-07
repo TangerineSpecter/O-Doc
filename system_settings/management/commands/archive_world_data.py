@@ -80,7 +80,7 @@ def _extract_work_done(result: dict) -> int:
         if isinstance(value, dict):
             total += _extract_work_done(value)
         elif isinstance(value, int) and not isinstance(value, bool):
-            if any(token in key for token in ('sealed', 'deleted', 'retired', 'folded', 'removed', 'upserted')):
+            if any(token in key for token in ('sealed', 'deleted', 'retired', 'folded', 'removed', 'upserted', 'archived')):
                 total += value
     return total
 

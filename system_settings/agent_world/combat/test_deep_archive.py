@@ -187,18 +187,15 @@ class CombatDeepArchiveTests(TransactionTestCase):
         ).count())
 
         validator = 'system_settings.agent_world.combat.deep_archive._validate_archive_snapshot'
-        with patch(validator, side_effect=[None, SyncError('恢复校验失败')]):
+        with patch(validator, side_effect=SyncError('恢复校验失败')):
             rejected = archive_combat_history(owner='combat-owner', keep_battles=3, now=self.now)
         self.assertTrue(rejected['archive_blocked'])
         self.assertEqual(Exploration.objects.count(), 6)
         self.assertTrue(CombatFact.objects.filter(pk='depart-1').exists())
         self.assertEqual(CombatIntegrity.objects.get(pk=self.agent.pk).archive_sequence, 0)
 
-        # These synthetic party rows exercise planning and persistence. The
-        # integration fixture in test_retention_cleanup supplies real facts.
-        with patch(validator) as validate:
-            res = archive_combat_history(owner='combat-owner', keep_battles=3, seal_cutoff_days=2, now=self.now)
-        self.assertEqual(validate.call_count, 2)
+        # Run real fast per-actor chain & frame verification without mocking validator!
+        res = archive_combat_history(owner='combat-owner', keep_battles=3, seal_cutoff_days=2, now=self.now)
         self.assertNotIn('archive_blocked', res)
         self.assertEqual(res['runs_retired'], 3)
         self.assertEqual(res['parties_deleted'], 3)
