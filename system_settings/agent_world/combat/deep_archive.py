@@ -10,7 +10,7 @@ from django.utils import timezone
 from utils.sync_policy import SyncError
 
 from ..analytics.archive import DEFAULT_SEAL_CUTOFF_DAYS, enqueue, sealed_days_for
-from ..farm_gate import guarded
+from ..farm_gate import guarded_write
 from ..life_models import LifeInterleavingState, LifeItem, LifeRevision
 from ..life_sync import checkpoint_all as checkpoint_life
 from ..life_time import SHANGHAI, local_time, storage_time
@@ -782,7 +782,7 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
                     else:
                         chain.archive_stock = _inventory_stock(actor, owner)
                     chain.save(update_fields=['archive_sequence', 'archive_digest', 'archive_stock'])
-                    facts_deleted += delete_with_sync_state(CombatFact, fact_pks)
+                    facts_deleted += delete_with_sync_state(CombatFact, fact_pks, cold_domain='combat')
                     touched_actors.add(actor)
 
         if retire_listings:
@@ -804,13 +804,13 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
             cov_pks = list(CombatPartyCoverage.objects.filter(pk__in=retire_party_ids).values_list('id', flat=True))
             settle_pks = [pk for pk, _ in retiring_party_settlements]
 
-            events_deleted = delete_with_sync_state(AdventureEvent, event_pks)
-            waves_deleted = delete_with_sync_state(AdventureWave, wave_pks)
-            delete_with_sync_state(AdventureMember, member_pks)
-            delete_with_sync_state(CombatPartyDay, day_pks)
-            delete_with_sync_state(CombatPartyCoverage, cov_pks)
-            settlements_deleted = delete_with_sync_state(CombatPartySettlement, settle_pks)
-            parties_deleted = delete_with_sync_state(AdventureParty, retire_party_ids)
+            events_deleted = delete_with_sync_state(AdventureEvent, event_pks, cold_domain='combat')
+            waves_deleted = delete_with_sync_state(AdventureWave, wave_pks, cold_domain='combat')
+            delete_with_sync_state(AdventureMember, member_pks, cold_domain='combat')
+            delete_with_sync_state(CombatPartyDay, day_pks, cold_domain='combat')
+            delete_with_sync_state(CombatPartyCoverage, cov_pks, cold_domain='combat')
+            settlements_deleted = delete_with_sync_state(CombatPartySettlement, settle_pks, cold_domain='combat')
+            parties_deleted = delete_with_sync_state(AdventureParty, retire_party_ids, cold_domain='combat')
             CombatRuntime.objects.filter(
                 pk__in=retire_party_ids, authorized=False, promotion_pending=False,
             ).delete()
@@ -824,10 +824,10 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
                 if run:
                     touched_actors.add(run.actor_id)
             enc_pks = list(CombatEncounter.objects.filter(exploration_id__in=retire_run_ids).values_list('id', flat=True))
-            encounters_deleted = delete_with_sync_state(CombatEncounter, enc_pks)
+            encounters_deleted = delete_with_sync_state(CombatEncounter, enc_pks, cold_domain='combat')
             solo_pks = [pk for pk, _ in retiring_solo_settlements]
-            delete_with_sync_state(CombatSoloSettlement, solo_pks)
-            runs_retired = delete_with_sync_state(Exploration, retire_run_ids)
+            delete_with_sync_state(CombatSoloSettlement, solo_pks, cold_domain='combat')
+            runs_retired = delete_with_sync_state(Exploration, retire_run_ids, cold_domain='combat')
             CombatRuntime.objects.filter(
                 pk__in=retire_run_ids, authorized=False, promotion_pending=False,
             ).delete()
@@ -844,9 +844,9 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
             res_rev_ids = list(
                 LifeRevision.objects.filter(item_id__in=res_item_ids).values_list('id', flat=True)
             ) if res_item_ids else []
-            delete_with_sync_state(LifeRevision, res_rev_ids)
-            delete_with_sync_state(LifeItem, res_item_ids)
-            reservations_deleted = delete_with_sync_state(AdventureReservation, retire_reservation_ids)
+            delete_with_sync_state(LifeRevision, res_rev_ids, cold_domain='life')
+            delete_with_sync_state(LifeItem, res_item_ids, cold_domain='life')
+            reservations_deleted = delete_with_sync_state(AdventureReservation, retire_reservation_ids, cold_domain='combat')
             # Prune aged sealed planning days that have zero remaining reservations.
             used_day_ids = set(
                 AdventureReservation.objects.filter(owner_id=owner).values_list('planning_day_id', flat=True)
@@ -857,14 +857,14 @@ def _archive_owner_combat(owner: str, profiles: list[CombatProfile], *, keep_bat
                 ).values_list('id', 'day')
                 if d_pk not in used_day_ids and day in plan['sealed']
             ]
-            delete_with_sync_state(AdventurePlanningDay, empty_days)
+            delete_with_sync_state(AdventurePlanningDay, empty_days, cold_domain='combat')
             checkpoint_life()
 
         # 6. Delete retired sold EquipmentInstance rows.
         sold_deleted = 0
         sold_touched_actors: set[str] = set()
         for actor, eq_pks in sorted(sold_pks_by_actor.items()):
-            deleted = delete_with_sync_state(EquipmentInstance, eq_pks)
+            deleted = delete_with_sync_state(EquipmentInstance, eq_pks, cold_domain='combat')
             if deleted:
                 sold_deleted += deleted
                 touched_actors.add(actor)
@@ -946,7 +946,7 @@ def _archive_combat_history(*, owner: str | None = None, keep_battles: int = DEF
     }
 
 
-@guarded
+@guarded_write
 def archive_combat_history(*, owner: str | None = None, keep_battles: int = DEFAULT_COMBAT_KEEP_BATTLES,
                            seal_cutoff_days: int = DEFAULT_SEAL_CUTOFF_DAYS,
                            market_retention_days: int = 14,

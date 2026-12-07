@@ -2,6 +2,8 @@
 import json
 from django.core.management.base import BaseCommand, CommandError
 
+from system_settings.agent_world.alchemy_models import AlchemyOperation
+from system_settings.agent_world.blacksmith_models import BlacksmithGoal, BlacksmithOperation
 from system_settings.agent_world.combat.analytics_models import CombatPartySettlement
 from system_settings.agent_world.combat.models import (
     CombatEncounter,
@@ -16,14 +18,16 @@ from system_settings.agent_world.combat.party_models import (
     AdventureParty,
     AdventureWave,
 )
+from system_settings.agent_world.cooking_models import CookingOperation
 from system_settings.agent_world.farm_models import FarmOperation
 from system_settings.agent_world.fishing.models import FishingEvent, FishingTrip
 from system_settings.agent_world.life_models import LifeItem, LifeRevision
 from system_settings.agent_world.maintenance.policy import load_policy
 from system_settings.agent_world.maintenance.runner import ALL_PHASES, run_maintenance_cycle
-from system_settings.agent_world.market_models import MarketListing, MarketSession, MarketTransaction
-from system_settings.agent_world.market_plan_models import MarketDispositionTask, MarketTick
-from system_settings.agent_world.models import WorldLedger
+from system_settings.agent_world.market_models import MarketBatch, MarketListing, MarketSession, MarketTransaction
+from system_settings.agent_world.market_plan_models import MarketDispositionTask, MarketGoal, MarketNoBuy, MarketPlan, MarketTick
+from system_settings.agent_world.models import WorldChange, WorldLedger
+from system_settings.agent_world.social_models import SocialEvent, SocialInbox, SocialOpportunity
 from system_settings.models import AgentActivity, AgentRunRecord, SyncEntityState, WorldAction
 from system_settings.token_usage.models import AgentTokenUsage, AgentTokenUsageDaily
 
@@ -44,13 +48,25 @@ REPORT_MODELS = (
     ('MarketTransaction', MarketTransaction),
     ('MarketSession', MarketSession),
     ('MarketListing', MarketListing),
+    ('MarketBatch', MarketBatch),
+    ('MarketPlan', MarketPlan),
+    ('MarketGoal', MarketGoal),
+    ('MarketNoBuy', MarketNoBuy),
     ('LifeRevision', LifeRevision),
     ('LifeItem', LifeItem),
     ('WorldLedger', WorldLedger),
     ('AgentRunRecord', AgentRunRecord),
     ('FarmOperation', FarmOperation),
+    ('CookingOperation', CookingOperation),
+    ('AlchemyOperation', AlchemyOperation),
+    ('BlacksmithOperation', BlacksmithOperation),
+    ('BlacksmithGoal', BlacksmithGoal),
     ('FishingTrip', FishingTrip),
     ('FishingEvent', FishingEvent),
+    ('SocialEvent', SocialEvent),
+    ('SocialOpportunity', SocialOpportunity),
+    ('SocialInbox', SocialInbox),
+    ('WorldChange', WorldChange),
     ('AgentActivity', AgentActivity),
     ('MarketTick', MarketTick),
     ('MarketDispositionTask', MarketDispositionTask),

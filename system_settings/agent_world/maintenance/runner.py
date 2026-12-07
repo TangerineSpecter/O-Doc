@@ -19,7 +19,13 @@ from .detail_archive import (
 from .ledger_archive import archive_world_ledger
 from .local_cleanup import cleanup_local_tables
 from .policy import ArchivePolicy, load_policy
+from .social_archive import archive_social_history, archive_world_changes
 from .sync_state_prune import prune_sync_entity_states
+from .workshop_archive import (
+    archive_alchemy_operations,
+    archive_blacksmith_operations,
+    archive_cooking_operations,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +96,25 @@ def run_maintenance_cycle(*, phases: tuple[str, ...] | list[str] | None = None,
             logger.warning('钓鱼归档校验失败，已保留明细：%s', exc)
             results['fishing'] = {'archive_blocked': True, 'reason': str(exc)}
 
+    cooking_result = None
+    alchemy_result = None
+    blacksmith_result = None
     market_result = None
     if 'details' in selected:
-        # Run market pruning after combat so retired combat facts unlock aged equipment/shop/potion trades in one round.
+        # Archive workshop operations right after combat so retired forge CombatFacts unlock Blacksmith rows.
+        cooking_result = archive_cooking_operations(
+            owner=owner, retention_days=cfg.world_detail_days,
+            max_rows=batch_size, dry_run=dry_run, now=current_now,
+        )
+        alchemy_result = archive_alchemy_operations(
+            owner=owner, retention_days=cfg.world_detail_days,
+            max_rows=batch_size, dry_run=dry_run, now=current_now,
+        )
+        blacksmith_result = archive_blacksmith_operations(
+            owner=owner, retention_days=cfg.world_detail_days,
+            max_rows=batch_size, dry_run=dry_run, now=current_now,
+        )
+        # Run market pruning after combat & fishing so retired facts unlock equipment, shop, batch, and fishing trades.
         market_result = archive_market_details(
             owner=owner, retention_days=cfg.world_detail_days,
             max_rows=batch_size, dry_run=dry_run, now=current_now,
@@ -110,7 +132,17 @@ def run_maintenance_cycle(*, phases: tuple[str, ...] | list[str] | None = None,
         results['details'] = {
             'farm': farm_result,
             'life': life_result,
+            'cooking': cooking_result,
+            'alchemy': alchemy_result,
+            'blacksmith': blacksmith_result,
             'market': market_result,
+            'social': archive_social_history(
+                owner=owner, retention_days=cfg.world_detail_days,
+                max_rows=batch_size, dry_run=dry_run, now=current_now,
+            ),
+            'world_change': archive_world_changes(
+                owner=owner, max_rows=batch_size, dry_run=dry_run, now=current_now,
+            ),
             'world_action': archive_world_actions(
                 owner=owner, retention_days=cfg.world_action_days,
                 max_rows=batch_size, dry_run=dry_run, now=current_now,

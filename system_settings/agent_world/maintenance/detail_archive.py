@@ -1,5 +1,6 @@
 """Rolling retention pruners for market, farm, life, WorldAction, run records, and work activities."""
 from collections import Counter
+from copy import deepcopy
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from django.db import transaction
@@ -8,14 +9,15 @@ from django.db.models.fields.json import KT
 from django.utils import timezone
 
 from system_settings.models import AgentActivity, AgentRunRecord, WorldAction
-from system_settings.sync_state import record_bulk_change
+from system_settings.sync_state import canonical_hash, record_bulk_change
 from ..alchemy_sync import checkpoint_all as checkpoint_alchemy
 from ..analytics.archive import enqueue, sealed_days_for
 from ..combat.models import CombatFact, CombatIntegrity, Exploration
 from ..cooking_sync import checkpoint_all as checkpoint_cooking
-from ..farm_gate import guarded
+from ..farm_gate import guarded_write
 from ..farm_models import AgentFarm, FarmOperation
-from ..fishing.models import FishingTrip
+from ..fishing.models import FishingConfig, FishingIntegrity, FishingProfile, FishingTrip
+from ..fishing.sync import database_data as fishing_database_data, digest as fishing_digest
 from ..life_models import LifeCycle, LifeInterleavingState, LifeItem, LifeRevision
 from ..life_sync import checkpoint_all as checkpoint_life
 from ..life_time import SHANGHAI, local_time, storage_time
@@ -111,7 +113,70 @@ def _combat_fact_market_refs(owner: str | None = None, *, prefix_cutoffs=None) -
     return tx_ids, listing_ids
 
 
-@guarded
+def _fishing_trade_stock_deltas(
+    owner_id: str,
+    actor_id: str,
+    kind: str,
+    result: dict,
+    fishing_config_owners: set[str],
+    fishing_profiles: set[tuple[str, str]],
+) -> list[tuple[str, str, str, int]] | None:
+    """Return exact fishing/sync.py stock deltas if this fishing trade can fold into FishingIntegrity.archived."""
+    sku = str(result.get('fishing_sku') or '')
+    if not sku.startswith(('bait.', 'fish.')):
+        return []
+    if owner_id not in fishing_config_owners:
+        return None
+    if kind in ('list', 'withdraw'):
+        return []
+    qty = result.get('quantity', 0)
+    if type(qty) is not int or qty < 0:
+        return None
+    if (owner_id, actor_id) not in fishing_profiles:
+        return None
+    if kind == 'buy_shop':
+        if not sku.startswith('bait.'):
+            return None
+        return [(owner_id, actor_id, sku, qty)] if qty else []
+    if kind == 'sell':
+        return [(owner_id, actor_id, sku, -qty)] if qty else []
+    if kind == 'buy_listing':
+        seller_id = str(result.get('seller_id') or '')
+        if not seller_id or (owner_id, seller_id) not in fishing_profiles:
+            return None
+        return [(owner_id, actor_id, sku, qty), (owner_id, seller_id, sku, -qty)] if qty else []
+    return None
+
+
+def _ensure_fishing_archive_entry(archived_map: dict, owner_id: str, actor_id: str) -> dict:
+    entry = archived_map.get(actor_id)
+    if isinstance(entry, dict) and 'stock' in entry and 'through' in entry:
+        return entry
+    entry = {
+        'through': ['1970-01-01T00:00:00.000+08:00', ''],
+        'source': canonical_hash(['fishing-market-stock-baseline', owner_id, actor_id]),
+        'experience': 0,
+        'days': {},
+        'discoveries': {},
+        'recent': [],
+        'stock': {},
+    }
+    archived_map[actor_id] = entry
+    return entry
+
+
+def _refresh_fishing_digests(owners: set[str]) -> None:
+    if not owners:
+        return
+    fish_data = fishing_database_data()
+    for oid in sorted(owners):
+        if FishingConfig.objects.filter(pk=oid).exists():
+            FishingIntegrity.objects.update_or_create(
+                pk=oid, defaults={'digest': fishing_digest(fish_data, oid)},
+            )
+
+
+@guarded_write
 def archive_market_details(*, owner: str | None = None, retention_days: int = 14,
                            max_rows: int = 20000, dry_run: bool = False, now=None,
                            listing_ids: set[str] | None = None, prefix_cutoffs=None) -> dict:
@@ -242,6 +307,7 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
             'kind': kind,
             'quantity': res.get('quantity'),
             'has_fishing': 'fishing_sku' in res,
+            'result': res,
             'listing_id': lid,
         }
     for lid, lrow in listing_by_id.items():
@@ -262,21 +328,29 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
     sealed_listings = _sealed_owner_days(list_owner_days, dry_run=dry_run)
 
     existing_combat_chains = set(CombatIntegrity.objects.values_list('pk', flat=True))
+    fishing_config_owners = set(
+        FishingConfig.objects.filter(**({'pk': owner} if owner is not None else {})).values_list('pk', flat=True)
+    )
+    fishing_profiles = set(
+        FishingProfile.objects.filter(**({'owner_id': owner} if owner is not None else {})).values_list('owner_id', 'pk')
+    )
 
     retire_listing_pks: list[str] = []
     retire_listing_tx_pks: list[str] = []
     combat_material_deltas: dict[str, Counter] = {}
+    fishing_stock_deltas: dict[tuple[str, str], Counter] = {}
+    fishing_touched_owners: set[str] = set()
     budget_left = max(1, int(max_rows))
 
     for lid, lrow in sorted(listing_by_id.items(), key=lambda kv: (kv[1]['updated_at'] or cutoff_dt, kv[0])):
         sku = str(((lrow.get('item') or {}).get('source') or {}).get('sku') or '')
-        # FishingIntegrity hashes all fish.* listings & transactions; never prune them here.
+        is_fish_listing = sku.startswith('fish.')
         is_candidate = (
             lrow['status'] != 'active'
             and lrow['updated_at'] is not None
             and lrow['updated_at'] < cutoff_dt
             and lid not in protected_listing_ids
-            and not sku.startswith('fish.')
+            and (not is_fish_listing or (listing_ids is None and lrow['owner_id'] in fishing_config_owners))
             and lrow['created_at'] is not None
             and local_time(lrow['created_at']).date() in sealed_listings.get(lrow['owner_id'], set())
             and local_time(lrow['updated_at']).date() in sealed_listings.get(lrow['owner_id'], set())
@@ -289,6 +363,8 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
         # Every linked MarketTransaction must also be eligible to retire atomically with the listing.
         can_retire_group = True
         group_deltas: list[tuple[str, str, int]] = []
+        group_fishing_deltas: list[tuple[str, str, str, int]] = []
+        group_touches_fishing = is_fish_listing
         for tid in linked_txs:
             if tid in protected_tx_ids:
                 can_retire_group = False
@@ -298,12 +374,24 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
                 # Transaction already gone or non-listing kind in operation_keys; fetch check via protection.
                 continue
             if (meta['session_status'] == 'active'
-                    or meta['has_fishing']
                     or not meta['created_at']
                     or meta['created_at'] >= cutoff_dt
                     or local_time(meta['created_at']).date() not in sealed_listings.get(meta['owner_id'], set())):
                 can_retire_group = False
                 break
+            if meta['has_fishing']:
+                if listing_ids is not None:
+                    can_retire_group = False
+                    break
+                fdeltas = _fishing_trade_stock_deltas(
+                    meta['owner_id'], meta['actor_id'], str(meta['kind'] or ''), meta['result'],
+                    fishing_config_owners, fishing_profiles,
+                )
+                if fdeltas is None:
+                    can_retire_group = False
+                    break
+                group_fishing_deltas.extend(fdeltas)
+                group_touches_fishing = True
             if sku.startswith('combat.material.') and meta['kind'] in ('list', 'buy_listing', 'withdraw'):
                 qty = meta['quantity']
                 if meta['actor_id'] not in existing_combat_chains or type(qty) is not int or qty < 1:
@@ -318,6 +406,10 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
             budget_left = max(0, budget_left - len(linked_txs))
             for actor_id, mat_sku, delta in group_deltas:
                 combat_material_deltas.setdefault(actor_id, Counter())[mat_sku] += delta
+            for oid, actor_id, fsku, delta in group_fishing_deltas:
+                fishing_stock_deltas.setdefault((oid, actor_id), Counter())[fsku] += delta
+            if group_touches_fishing:
+                fishing_touched_owners.add(lrow['owner_id'])
         else:
             protected_tx_ids.update(linked_txs)
 
@@ -340,34 +432,50 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
             orphan_listing_tx_pks.append(tid)
             budget_left -= 1
 
-    # Collect non-listing aged sealed MarketTransaction rows (shop trades, combat sales, potion buys, etc.).
+    # Collect non-listing aged sealed MarketTransaction rows (including foldable fishing buy_shop/sell trades).
     retire_listing_tx_set = set(retire_listing_tx_pks) | set(orphan_listing_tx_pks)
     other_tx_pks: list[str] = []
     if budget_left > 0 and listing_ids is None:
         tx_qs = (
             MarketTransaction.objects.filter(created_at__lt=cutoff_dt)
             .exclude(session__status='active')
-            .exclude(result__has_key='fishing_sku')
             .exclude(Q(operation__has_key='kind') & Q(operation__kind__in=listing_kinds))
         )
         if owner is not None:
             tx_qs = tx_qs.filter(owner_id=owner)
         # Stream past protected rows so an old protected prefix cannot stall unprotected pruning.
         tx_candidates: list[dict] = []
-        for row in tx_qs.order_by('created_at', 'pk').values('id', 'owner_id', 'created_at').iterator(chunk_size=2000):
+        tx_fish_deltas_by_id: dict[str, list[tuple[str, str, str, int]]] = {}
+        for row in tx_qs.order_by('created_at', 'pk').values(
+            'id', 'owner_id', 'actor_id', 'created_at', 'operation', 'result',
+        ).iterator(chunk_size=2000):
             tid = str(row['id'])
             if tid in protected_tx_ids or tid in retire_listing_tx_set:
                 continue
+            res = row['result'] if isinstance(row['result'], dict) else {}
+            if 'fishing_sku' in res:
+                op = row['operation'] if isinstance(row['operation'], dict) else {}
+                fdeltas = _fishing_trade_stock_deltas(
+                    row['owner_id'], row['actor_id'], str(op.get('kind') or ''), res,
+                    fishing_config_owners, fishing_profiles,
+                )
+                if fdeltas is None:
+                    continue
+                tx_fish_deltas_by_id[tid] = fdeltas
             tx_candidates.append(row)
             if len(tx_candidates) >= budget_left:
                 break
         sealed_tx = _sealed_owner_days(
             [(r['owner_id'], local_time(r['created_at']).date()) for r in tx_candidates], dry_run=dry_run,
         )
-        other_tx_pks = [
-            r['id'] for r in tx_candidates
-            if local_time(r['created_at']).date() in sealed_tx.get(r['owner_id'], set())
-        ]
+        for r in tx_candidates:
+            if local_time(r['created_at']).date() in sealed_tx.get(r['owner_id'], set()):
+                tid = str(r['id'])
+                other_tx_pks.append(r['id'])
+                if tid in tx_fish_deltas_by_id:
+                    for oid, actor_id, fsku, delta in tx_fish_deltas_by_id[tid]:
+                        fishing_stock_deltas.setdefault((oid, actor_id), Counter())[fsku] += delta
+                    fishing_touched_owners.add(r['owner_id'])
 
     # Deduplicate while preserving deterministic order.
     tx_pks = list(dict.fromkeys([*retire_listing_tx_pks, *orphan_listing_tx_pks, *other_tx_pks]))
@@ -464,22 +572,50 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
                 chain.archive_stock = dict(sorted((k, v) for k, v in stock.items() if v))
                 chain.save(update_fields=['archive_stock'])
 
+        # 1b. Fold retired fishing market trade stock deltas into FishingIntegrity.archived[actor]['stock'].
+        if fishing_stock_deltas:
+            for oid in sorted({o for o, _ in fishing_stock_deltas}):
+                integrity, _ = FishingIntegrity.objects.select_for_update().get_or_create(pk=oid)
+                archived_map = deepcopy(integrity.archived) if isinstance(integrity.archived, dict) else {}
+                for (o, actor_id), sku_deltas in sorted(fishing_stock_deltas.items()):
+                    if o != oid:
+                        continue
+                    entry = _ensure_fishing_archive_entry(archived_map, oid, actor_id)
+                    stock = Counter(entry.get('stock') or {})
+                    for fsku, delta in sku_deltas.items():
+                        stock[fsku] += delta
+                    entry['stock'] = dict(sorted((k, v) for k, v in stock.items() if v))
+                integrity.archived = archived_map
+                integrity.save(update_fields=['archived'])
+
         # 2. Fold coupled market:* WorldLedger entries with strict balance invariance.
         ledgers_folded = 0
         for aid, ledger_pks in sorted(coupled_ledgers_by_agent.items()):
             ledgers_folded += fold_agent_ledger_rows_in_tx(aid, ledger_pks, cutoff_dt)
 
         # 3. Delete retiring MarketBatch, MarketTransaction, MarketListing, MarketGoal, and MarketPlan rows.
-        batch_deleted = delete_with_sync_state(MarketBatch, retire_batch_pks)
-        tx_deleted = delete_with_sync_state(MarketTransaction, tx_pks)
-        listing_deleted = delete_with_sync_state(MarketListing, retire_listing_pks)
-        goal_deleted = delete_with_sync_state(MarketGoal, retire_goal_pks)
-        plan_deleted = delete_with_sync_state(MarketPlan, retire_plan_pks)
+        batch_deleted = delete_with_sync_state(MarketBatch, retire_batch_pks, cold_domain='market')
+        tx_deleted = delete_with_sync_state(MarketTransaction, tx_pks, cold_domain='market')
+        listing_deleted = delete_with_sync_state(MarketListing, retire_listing_pks, cold_domain='market')
+        goal_deleted = delete_with_sync_state(MarketGoal, retire_goal_pks, cold_domain='market')
+        plan_deleted = delete_with_sync_state(MarketPlan, retire_plan_pks, cold_domain='market')
 
-        # Strip retired or missing transaction keys from surviving aged fishing-referenced batches so reconcile_market stays valid.
+        # 3b. Any expired sealed batch no longer referenced by a surviving fishing buy_shop tx can now retire too;
+        # surviving fishing-referenced aged batches have retired/missing purchase_keys trimmed.
         batches_trimmed = 0
         if prune_keys_batch_ids:
-            surviving_batches = list(MarketBatch.objects.filter(pk__in=prune_keys_batch_ids))
+            still_fish_batches: set[str] = set()
+            rem_fish_qs = MarketTransaction.objects.filter(result__has_key='fishing_sku', operation__kind='buy_shop')
+            if owner is not None:
+                rem_fish_qs = rem_fish_qs.filter(owner_id=owner)
+            for op in rem_fish_qs.values_list('operation', flat=True).iterator(chunk_size=1000):
+                if isinstance(op, dict) and op.get('batch_id'):
+                    still_fish_batches.add(str(op['batch_id']))
+            unlocked_batches = sorted(prune_keys_batch_ids - still_fish_batches)
+            if unlocked_batches:
+                batch_deleted += delete_with_sync_state(MarketBatch, unlocked_batches, cold_domain='market')
+            keep_trim_ids = prune_keys_batch_ids & still_fish_batches
+            surviving_batches = list(MarketBatch.objects.filter(pk__in=keep_trim_ids)) if keep_trim_ids else []
             referenced_keys = sorted({
                 str(k) for b in surviving_batches if isinstance(b.purchase_keys, list)
                 for k in b.purchase_keys if k
@@ -523,13 +659,15 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
             r['id'] for r in sess_candidates
             if local_time(r['created_at']).date() in sealed_sess.get(r['owner_id'], set())
         ]
-        sess_deleted = delete_with_sync_state(MarketSession, sess_pks)
+        sess_deleted = delete_with_sync_state(MarketSession, sess_pks, cold_domain='market')
 
         # 5. Refresh integrity checkpoints ONCE after batch deletion inside suspend_tracking().
         if tx_deleted or listing_deleted or sess_deleted or batch_deleted or plan_deleted or goal_deleted or batches_trimmed:
             refresh_market_checkpoints()
             checkpoint_cooking()
             checkpoint_alchemy()
+        if fishing_touched_owners:
+            _refresh_fishing_digests(fishing_touched_owners)
 
     return {
         'transactions_deleted': tx_deleted,
@@ -650,7 +788,7 @@ def _compute_farm_prefix_cut(state: dict, ops_by_id: dict, surviving_plan_ids: s
     return best_cut, best_exp, best_rem
 
 
-@guarded
+@guarded_write
 def archive_farm_operations(*, owner: str | None = None, retention_days: int = 14,
                             max_rows: int = 20000, dry_run: bool = False, now=None) -> dict:
     """Prune aged terminal planting_plans and prefix-archive sealed FarmOperation rows with chain baselines."""
@@ -775,7 +913,7 @@ def archive_farm_operations(*, owner: str | None = None, retention_days: int = 1
                 locked_farm.save(update_fields=['state'])
                 any_farm_updated = True
 
-            deleted = delete_with_sync_state(FarmOperation, retire_all_pks) if retire_all_pks else 0
+            deleted = delete_with_sync_state(FarmOperation, retire_all_pks, cold_domain='farm') if retire_all_pks else 0
             total_deleted += deleted
             total_ledgers_folded += folded
             remaining -= deleted
@@ -792,7 +930,7 @@ def archive_farm_operations(*, owner: str | None = None, retention_days: int = 1
     }
 
 
-@guarded
+@guarded_write
 def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
                          max_rows: int = 20000, dry_run: bool = False, now=None) -> dict:
     """Prune aged terminal LifeItem rows, their LifeRevision diffs, and unreferenced LifeCycle rows."""
@@ -814,7 +952,6 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
             scheduled_at__lt=cutoff_dt,
         )
         .exclude(pk__in=protected_item_ids)
-        .exclude(activity='fishing')
         .exclude(context__has_key='adventure_reservation_id')
         .filter(
             ~Exists(LotteryTicket.objects.filter(life_item_id=OuterRef('pk'))),
@@ -823,7 +960,9 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
     )
     if owner is not None:
         item_qs = item_qs.filter(owner_id=owner)
-    item_pks = list(item_qs.order_by('scheduled_at', 'pk').values_list('id', flat=True)[:max_rows])
+    item_rows = list(item_qs.order_by('scheduled_at', 'pk').values('id', 'owner_id', 'activity')[:max_rows])
+    item_pks = [r['id'] for r in item_rows]
+    fishing_life_owners = {r['owner_id'] for r in item_rows if r['activity'] == 'fishing' and r['owner_id']}
     rev_pks = list(LifeRevision.objects.filter(item_id__in=item_pks).values_list('id', flat=True)) if item_pks else []
 
     if dry_run:
@@ -839,16 +978,18 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
         }
 
     with transaction.atomic():
-        revs_deleted = delete_with_sync_state(LifeRevision, rev_pks)
-        items_deleted = delete_with_sync_state(LifeItem, item_pks)
+        revs_deleted = delete_with_sync_state(LifeRevision, rev_pks, cold_domain='life')
+        items_deleted = delete_with_sync_state(LifeItem, item_pks, cold_domain='life')
         has_live_item = LifeItem.objects.filter(cycle_id=OuterRef('pk'))
         cycle_qs = LifeCycle.objects.filter(ends_at__lt=cutoff_dt).annotate(_used=Exists(has_live_item)).filter(_used=False)
         if owner is not None:
             cycle_qs = cycle_qs.filter(owner_id=owner)
         cycle_pks = list(cycle_qs.order_by('ends_at', 'pk').values_list('id', flat=True)[:max_rows])
-        cycles_deleted = delete_with_sync_state(LifeCycle, cycle_pks)
+        cycles_deleted = delete_with_sync_state(LifeCycle, cycle_pks, cold_domain='life')
         if revs_deleted or items_deleted or cycles_deleted:
             checkpoint_life()
+        if fishing_life_owners:
+            _refresh_fishing_digests(fishing_life_owners)
 
     return {
         'life_items_deleted': items_deleted,
@@ -858,7 +999,7 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
     }
 
 
-@guarded
+@guarded_write
 def archive_world_actions(*, owner: str | None = None, retention_days: int = 7, max_rows: int = 20000,
                           dry_run: bool = False, now=None) -> dict:
     """Prune aged completed WorldAction rows while preserving all cross-domain integrity evidence."""
@@ -923,11 +1064,11 @@ def archive_world_actions(*, owner: str | None = None, retention_days: int = 7, 
     if dry_run:
         return {'world_actions_deleted': len(pks), 'cutoff_day': cutoff_day.isoformat()}
     with transaction.atomic():
-        deleted = delete_with_sync_state(WorldAction, pks)
+        deleted = delete_with_sync_state(WorldAction, pks, cold_domain='world_action')
     return {'world_actions_deleted': deleted, 'cutoff_day': cutoff_day.isoformat()}
 
 
-@guarded
+@guarded_write
 def archive_run_records(*, owner: str | None = None, retention_days: int = 14,
                         max_rows: int = 20000, dry_run: bool = False, now=None) -> dict:
     """Prune aged finished AgentRunRecord rows after sealing, keeping parent records of retained follow-ups."""
@@ -962,11 +1103,11 @@ def archive_run_records(*, owner: str | None = None, retention_days: int = 14,
     if dry_run:
         return {'run_records_deleted': len(pks), 'cutoff_day': cutoff_day.isoformat()}
     with transaction.atomic():
-        deleted = delete_with_sync_state(AgentRunRecord, pks)
+        deleted = delete_with_sync_state(AgentRunRecord, pks, cold_domain='run_record')
     return {'run_records_deleted': deleted, 'cutoff_day': cutoff_day.isoformat()}
 
 
-@guarded
+@guarded_write
 def archive_work_activities(*, owner: str | None = None, retention_days: int = 30,
                             max_rows: int = 20000, dry_run: bool = False, now=None) -> dict:
     """Prune aged work-only AgentActivity rows while permanently retaining publications and interactions."""
@@ -987,5 +1128,5 @@ def archive_work_activities(*, owner: str | None = None, retention_days: int = 3
     if dry_run:
         return {'work_activities_deleted': len(pks), 'cutoff_day': cutoff_day.isoformat()}
     with transaction.atomic():
-        deleted = delete_with_sync_state(AgentActivity, pks)
+        deleted = delete_with_sync_state(AgentActivity, pks, cold_domain='activity')
     return {'work_activities_deleted': deleted, 'cutoff_day': cutoff_day.isoformat()}

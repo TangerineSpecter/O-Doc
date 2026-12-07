@@ -8,7 +8,7 @@ from system_settings.models import WorldAction
 from utils.sync_datetime import serialize_queryset
 from utils.sync_policy import SyncError
 from ..combat.migration_guard import is_protected
-from ..farm_gate import guarded
+from ..farm_gate import guarded_write
 from ..life_models import LifeItem
 from ..maintenance.sync_state_prune import delete_with_sync_state
 from ..travel_models import AgentInventoryItem
@@ -72,7 +72,7 @@ def _archive_candidates(owner: str | None, max_trips: int) -> list[tuple[list[st
     return [(boundary, account, actor) for _, boundary, account, actor in sorted(candidates)[:max_trips]]
 
 
-@guarded
+@guarded_write
 @transaction.atomic
 def archive_fishing_history(*, owner: str | None = None, max_trips: int = 2000, dry_run: bool = False) -> dict:
     if is_protected() and not dry_run:
@@ -116,10 +116,10 @@ def archive_fishing_history(*, owner: str | None = None, max_trips: int = 2000, 
 
     for account in sorted(changed_accounts):
         FishingIntegrity.objects.update_or_create(pk=account, defaults={'archived': by_account[account]})
-    delete_with_sync_state(FishingTripDay, FishingTripDay.objects.filter(trip_id__in=archived_ids).values_list('pk', flat=True))
-    delete_with_sync_state(FishingTripCoverage, archived_ids)
-    delete_with_sync_state(FishingEvent, [row['pk'] for pk in archived_ids for row in events[pk]])
-    delete_with_sync_state(FishingTrip, archived_ids)
+    delete_with_sync_state(FishingTripDay, FishingTripDay.objects.filter(trip_id__in=archived_ids).values_list('pk', flat=True), cold_domain='fishing')
+    delete_with_sync_state(FishingTripCoverage, archived_ids, cold_domain='fishing')
+    delete_with_sync_state(FishingEvent, [row['pk'] for pk in archived_ids for row in events[pk]], cold_domain='fishing')
+    delete_with_sync_state(FishingTrip, archived_ids, cold_domain='fishing')
     FishingRuntime.objects.filter(pk__in=archived_ids).delete()
     try:
         checkpoint_all()

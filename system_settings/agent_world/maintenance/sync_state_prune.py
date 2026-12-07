@@ -6,13 +6,16 @@ from django.utils import timezone
 
 from system_settings.models import SyncEntityState
 from system_settings.sync_state import LOCAL_ONLY_MODEL_LABELS, PERMANENT_DELETE_HASH_PREFIX, suspend_tracking
+from .cold_archive import export_rows_to_cold_archive
 
 
-def delete_with_sync_state(model, pks, *, chunk_size: int = 5000) -> int:
-    """Delete business rows without creating sync tombstones and remove their SyncEntityState rows."""
+def delete_with_sync_state(model, pks, *, chunk_size: int = 5000, cold_domain: str | None = None) -> int:
+    """Optionally export to JSONL.gz cold archive, then delete rows without tombstones and prune SyncEntityState."""
     ordered = sorted({str(pk) for pk in pks if pk is not None and str(pk) != ''})
     if not ordered:
         return 0
+    if cold_domain:
+        export_rows_to_cold_archive(cold_domain, model, ordered, chunk_size=min(2000, chunk_size))
     label = model._meta.label_lower
     pk_field = model._meta.pk.attname
     deleted_total = 0

@@ -48,8 +48,17 @@ def reconcile_alchemy(*, source_hashes: dict | None = None) -> None:
         expected = source_hashes.get(owner) if source_hashes is not None else integrity.hashes if integrity else None
         if not integrity or expected != fingerprints(owner) or not AlchemyCatalog.objects.filter(pk=owner).exists():
             raise SyncError('炼金快照不完整，拒绝恢复：' + ','.join(key for key, value in fingerprints(owner).items() if not integrity or integrity.hashes.get(key) != value))
+        archived_map = integrity.archived if isinstance(integrity.archived, dict) else {}
         for skill in AlchemySkill.objects.filter(owner_id=owner):
-            experience = 0
+            archived_entry = archived_map.get(skill.pk)
+            if archived_entry is not None:
+                if (not isinstance(archived_entry, dict)
+                        or type(archived_entry.get('experience', 0)) is not int
+                        or archived_entry.get('experience', 0) < 0):
+                    raise SyncError('炼金归档基线无效')
+                experience = archived_entry.get('experience', 0)
+            else:
+                experience = 0
             for op in sorted(AlchemyOperation.objects.filter(owner_id=owner, actor_id=skill.pk), key=lambda row: row.result.get('experience_before', -1)):
                 gained = validate_quality_operation(op, experience)
                 if op.result.get('experience_before') != experience or op.result.get('experience_gained') != gained:

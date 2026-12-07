@@ -4,7 +4,7 @@ from django.db import transaction
 from django.db.models import Min
 from django.utils import timezone
 
-from system_settings.agent_world.farm_gate import guarded
+from system_settings.agent_world.farm_gate import guarded_write
 from system_settings.agent_world.life_time import SHANGHAI, local_time, storage_time
 from system_settings.models import SyncEntityState
 from system_settings.sync_state import suspend_tracking
@@ -90,7 +90,7 @@ def _archive_single_day(rows, day, *, dry_run: bool = False) -> dict:
         }
 
 
-@guarded
+@guarded_write
 def archive_token_usage_batch(*, retention_days: int = DEFAULT_TOKEN_DETAIL_RETENTION_DAYS, owner: str | None = None,
                               max_days: int = 7, dry_run: bool = False, now=None) -> dict:
     """Archive complete Shanghai calendar days strictly older than retention_days."""

@@ -44,6 +44,7 @@ class CookingOperation(models.Model):
 class CookingIntegrity(models.Model):
     id = models.CharField(primary_key=True, max_length=40)
     hashes = models.JSONField(default=dict)
+    archived = models.JSONField(default=dict, blank=True)
 
     class Meta:
         app_label = 'system_settings'

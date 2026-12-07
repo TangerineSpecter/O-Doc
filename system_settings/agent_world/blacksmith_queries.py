@@ -7,7 +7,7 @@ from django.db.models import Count
 from system_settings.models import WorldAction
 from .blacksmith_catalog import BANDS, QUALITY_PROBABILITIES, ENERGY_COST, MAX_PIECES, material_definitions, rules_for, validate_rule
 from .blacksmith_candidates import planning_facts, read_catalog, template_options
-from .blacksmith_models import BlacksmithOperation
+from .blacksmith_models import BlacksmithIntegrity, BlacksmithOperation
 from .inventory_stock import inventory_items
 
 
@@ -28,6 +28,14 @@ def overview(owner: str, agent=None) -> dict:
     counts = dict(BlacksmithOperation.objects.filter(owner_id=owner,
         **({'actor_id': agent.pk} if agent else {})).order_by().values('recipe_id').annotate(total=Count('pk'))
         .values_list('recipe_id', 'total'))
+    archived_map = BlacksmithIntegrity.objects.filter(pk=owner).values_list('archived', flat=True).first() or {}
+    if isinstance(archived_map, dict):
+        entries = [archived_map.get(agent.pk)] if agent else list(archived_map.values())
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get('counts'), dict):
+                for rid, cnt in entry['counts'].items():
+                    if isinstance(cnt, int) and cnt > 0:
+                        counts[rid] = counts.get(rid, 0) + cnt
     recipes = []
     for identity, rule in rules.items():
         try:

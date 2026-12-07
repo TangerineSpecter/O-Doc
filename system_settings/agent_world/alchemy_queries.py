@@ -3,7 +3,7 @@ import copy
 from decimal import Decimal
 from django.db.models import Sum, Count
 from system_settings.models import Agent
-from .alchemy_models import AlchemySkill, AlchemyOperation, AlchemyCatalog
+from .alchemy_models import AlchemySkill, AlchemyOperation, AlchemyCatalog, AlchemyIntegrity
 from .alchemy_catalog import rules_for, MATERIALS, DUNGEONS, DESCRIPTION, source_for
 from .inventory_stock import inventory_items
 from .alchemy_limits import MAX_BOTTLES
@@ -26,6 +26,11 @@ def overview(owner: str, actor_id: str) -> dict:
     validate_actor(owner, actor_id)
     skill = AlchemySkill.objects.filter(pk=actor_id, owner_id=owner).first()
     made = AlchemyOperation.objects.filter(owner_id=owner, actor_id=actor_id).count()
+    archived_map = AlchemyIntegrity.objects.filter(pk=owner).values_list('archived', flat=True).first() or {}
+    if isinstance(archived_map, dict) and isinstance(archived_map.get(actor_id), dict):
+        entry_counts = archived_map[actor_id].get('counts')
+        if isinstance(entry_counts, dict):
+            made += sum(v for v in entry_counts.values() if isinstance(v, int) and v > 0)
     return {'actor_id': actor_id, **skill_progress(skill.experience if skill else 0), 'bottles_made': made}
 
 
@@ -48,6 +53,14 @@ def recipes(owner: str, agent: Agent | None = None) -> list[dict]:
     quantities = dict(inventory_items(agent.pk, owner).order_by().filter(
         source__sku__startswith='combat.material.').values('source__sku').annotate(total=Sum('quantity')).values_list('source__sku', 'total')) if agent else {}
     counts = dict(AlchemyOperation.objects.filter(owner_id=owner, **({'actor_id': agent.pk} if agent else {})).values('recipe_id').annotate(total=Count('pk')).values_list('recipe_id', 'total'))
+    archived_map = AlchemyIntegrity.objects.filter(pk=owner).values_list('archived', flat=True).first() or {}
+    if isinstance(archived_map, dict):
+        entries = [archived_map.get(agent.pk)] if agent else list(archived_map.values())
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get('counts'), dict):
+                for rid, cnt in entry['counts'].items():
+                    if isinstance(cnt, int) and cnt > 0:
+                        counts[rid] = counts.get(rid, 0) + cnt
     potion_owned, potion_by_stars = {}, {}
     if agent:
         for item in inventory_items(agent.pk, owner).filter(source__sku__startswith='elixir.'):

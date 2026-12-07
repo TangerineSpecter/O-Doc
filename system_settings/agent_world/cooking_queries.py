@@ -2,7 +2,7 @@
 from decimal import Decimal
 from django.db.models import Sum, Count
 from system_settings.models import Agent
-from .cooking_models import CookingSkill, CookingOperation, CookingCatalog
+from .cooking_models import CookingSkill, CookingOperation, CookingCatalog, CookingIntegrity
 from .cooking_catalog import rules_for, INGREDIENTS, DESCRIPTION, skill_progress
 from .inventory_stock import inventory_items
 from .cooking_materials import material_pool, allocate
@@ -63,6 +63,14 @@ def recipes(owner: str, agent: Agent | None = None) -> list[dict]:
     energy = stamina(agent) if agent else Decimal(0)
     quantities = dict(inventory_items(agent.pk, owner).order_by().values('source__sku').annotate(total=Sum('quantity')).values_list('source__sku', 'total')) if agent else {}
     counts = dict(CookingOperation.objects.filter(owner_id=owner, **({'actor_id': agent.pk} if agent else {})).values('recipe_id').annotate(total=Count('pk')).values_list('recipe_id', 'total'))
+    archived_map = CookingIntegrity.objects.filter(pk=owner).values_list('archived', flat=True).first() or {}
+    if isinstance(archived_map, dict):
+        entries = [archived_map.get(agent.pk)] if agent else list(archived_map.values())
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get('counts'), dict):
+                for rid, cnt in entry['counts'].items():
+                    if isinstance(cnt, int) and cnt > 0:
+                        counts[rid] = counts.get(rid, 0) + cnt
     catalog = CookingCatalog.objects.filter(pk=owner).first()
     icons = catalog.item_icons if catalog else {}
     from assets.models import Asset

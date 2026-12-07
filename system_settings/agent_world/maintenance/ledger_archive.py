@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from user.models import UserProfile
 from ..analytics.archive import enqueue, sealed_days_for
-from ..farm_gate import guarded
+from ..farm_gate import guarded_write
 from ..life_models import LifeItem
 from ..life_time import SHANGHAI, local_time, storage_time
 from ..lottery_models import LotteryRound
@@ -114,7 +114,7 @@ def fold_agent_ledger_rows_in_tx(agent_id: str, pks: list[str], cutoff_dt) -> in
         carry.snapshot = snap
         carry.save(update_fields=['amount', 'agent_name', 'snapshot'])
 
-    deleted = delete_with_sync_state(WorldLedger, [r['id'] for r in live_rows])
+    deleted = delete_with_sync_state(WorldLedger, [r['id'] for r in live_rows], cold_domain='ledger')
 
     after_total = (
         WorldLedger.objects.filter(agent_id=agent_id).aggregate(total=Sum('amount'))['total']
@@ -127,7 +127,7 @@ def fold_agent_ledger_rows_in_tx(agent_id: str, pks: list[str], cutoff_dt) -> in
     return deleted
 
 
-@guarded
+@guarded_write
 def archive_world_ledger(*, owner: str | None = None, retention_days: int = 14,
                          dry_run: bool = False, now=None) -> dict:
     """Fold aged WorldLedger entries into one kind='opening' carry-over row per agent with strict balance assertion."""

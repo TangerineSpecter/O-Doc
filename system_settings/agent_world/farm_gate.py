@@ -39,3 +39,14 @@ def guarded(fn):
         with farm_gate():
             return fn(*args, **kwargs)
     return wrapped
+
+
+def guarded_write(fn):
+    """Acquire farm_gate for mutating archive runs; allow dry_run=True previews to execute lock-free."""
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        if kwargs.get('dry_run'):
+            return fn(*args, **kwargs)
+        with farm_gate():
+            return fn(*args, **kwargs)
+    return wrapped
