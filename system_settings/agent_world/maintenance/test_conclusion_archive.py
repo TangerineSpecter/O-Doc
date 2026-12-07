@@ -435,6 +435,7 @@ class ConclusionArchiveTests(TransactionTestCase):
         self.assertTrue(WorldChange.objects.filter(pk=wc_curr.pk).exists())
 
     def test_dry_run_skips_farm_gate_lock(self):
+        from .local_cleanup import cleanup_local_tables
         with patch('system_settings.agent_world.farm_gate.farm_gate', side_effect=AssertionError('dry_run不应抢锁')):
             archive_market_details(owner='concl-owner', dry_run=True, now=self.now)
             archive_cooking_operations(owner='concl-owner', dry_run=True, now=self.now)
@@ -444,3 +445,72 @@ class ConclusionArchiveTests(TransactionTestCase):
             archive_world_changes(dry_run=True, now=self.now)
             archive_fishing_history(owner='concl-owner', dry_run=True)
             archive_combat_history(owner='concl-owner', dry_run=True, now=self.now)
+            cleanup_local_tables(dry_run=True, now=self.now)
+
+    def test_stale_unlisted_nobuy_and_aged_retained_life_revisions_are_pruned_safely(self):
+        from ..combat.models import CombatProfile, EquipmentInstance
+        from ..life_models import LifeRevision
+        from ..life_sync import reconcile_life
+        from ..market_plan_models import MarketNoBuy
+        from .local_cleanup import cleanup_local_tables
+
+        MarketConfig.objects.create(id='concl-owner', slot_count=8, seed='nb-seed')
+        LifeConfig.objects.create(id='concl-owner', settings={})
+        LifeProfile.objects.create(id=self.agent.pk, owner_id='concl-owner')
+        CombatProfile.objects.create(id=self.peer.pk, owner_id='concl-owner', actor_name=self.peer.name, catalog_id='c1')
+        sample_rules = {'slot': 'weapon', 'grip': 'one_handed', 'jobs': ['adventurer'], 'required_level': 1}
+        eq_active = EquipmentInstance.objects.create(
+            id='eq-active-list', owner_id='concl-owner', actor_id=self.peer.pk, catalog_id='c1',
+            template_id='tpl.sword', snapshot={'slot': 'weapon'}, rules=sample_rules, sold=False,
+        )
+        eq_unlisted = EquipmentInstance.objects.create(
+            id='eq-unlisted-old', owner_id='concl-owner', actor_id=self.peer.pk, catalog_id='c1',
+            template_id='tpl.axe', snapshot={'slot': 'weapon'}, rules=sample_rules, sold=False,
+        )
+        MarketListing.objects.create(
+            id='ml-active-eq', owner_id='concl-owner', seller_id=self.peer.pk, seller_name=self.peer.name,
+            item={
+                'quantity': 1,
+                'equipment_snapshot': eq_active.snapshot,
+                'source': {'kind': 'combat_equipment', 'equipment_id': eq_active.pk},
+            },
+            initial_quantity=1, remaining_quantity=1, unit_price=Decimal('10'), status='active',
+        )
+        nb_keep = MarketNoBuy.objects.create(
+            id='nb-active-eq', owner_id='concl-owner', actor_id=self.agent.pk, equipment_id=eq_active.pk,
+        )
+        MarketNoBuy.objects.filter(pk=nb_keep.pk).update(decided_at=self.old_at)
+        nb_drop = MarketNoBuy.objects.create(
+            id='nb-unlisted-old', owner_id='concl-owner', actor_id=self.agent.pk, equipment_id=eq_unlisted.pk,
+        )
+        MarketNoBuy.objects.filter(pk=nb_drop.pk).update(decided_at=self.old_at)
+        refresh_market_checkpoints()
+
+        loc = cleanup_local_tables(retention_days=3, now=self.now)
+        self.assertEqual(loc['orphan_no_buy_deleted'], 1)
+        self.assertTrue(MarketNoBuy.objects.filter(pk=nb_keep.pk).exists())
+        self.assertFalse(MarketNoBuy.objects.filter(pk=nb_drop.pk).exists())
+        reconcile_market()
+
+        # Retained terminal LifeItem (pinned by LifeInterleavingState) keeps item but drops aged LifeRevisions.
+        from ..life_models import LifeInterleavingState
+        li_retained = LifeItem.objects.create(
+            id='li-retained-res', owner_id='concl-owner', actor_id=self.agent.pk, activity='cooking',
+            original_at=self.old_at, scheduled_at=self.old_at, status='completed',
+            context={'interleaving': {
+                'version': 1, 'opportunity_id': 'li-retained-res',
+                'expires_at': self.now.isoformat(), 'choices': [],
+            }},
+        )
+        LifeInterleavingState.objects.create(id=self.agent.pk, owner_id='concl-owner', item=li_retained)
+        LifeRevision.objects.create(id='lr-aged-retained', item=li_retained, reason='adjust', created_at=self.old_at)
+        LifeRevision.objects.create(id='lr-recent-retained', item=li_retained, reason='recent', created_at=self.recent_at)
+        checkpoint_life()
+
+        lres = archive_life_details(owner='concl-owner', retention_days=3, now=self.now)
+        self.assertEqual(lres['life_items_deleted'], 0)
+        self.assertEqual(lres['life_revisions_deleted'], 1)
+        self.assertTrue(LifeItem.objects.filter(pk=li_retained.pk).exists())
+        self.assertFalse(LifeRevision.objects.filter(pk='lr-aged-retained').exists())
+        self.assertTrue(LifeRevision.objects.filter(pk='lr-recent-retained').exists())
+        reconcile_life()

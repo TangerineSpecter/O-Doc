@@ -6,7 +6,9 @@ from django.utils import timezone
 
 from ..combat.models import CombatRuntime, EquipmentInstance, Exploration
 from ..combat.party_models import AdventureParty
+from ..farm_gate import guarded_write
 from ..life_time import SHANGHAI, local_time, storage_time
+from ..market_models import MarketListing
 from ..market_plan_models import MarketDispositionTask, MarketNoBuy, MarketTick
 from ..market_sync import refresh_restored_checkpoints as refresh_market_checkpoints
 from .sync_state_prune import delete_with_sync_state
@@ -22,6 +24,7 @@ def _batch_delete(model, pks, chunk_size: int = 5000) -> int:
     return total
 
 
+@guarded_write
 def cleanup_local_tables(*, retention_days: int = 7, max_rows: int = 20000,
                          dry_run: bool = False, now=None) -> dict:
     """Trim aged device-local MarketTick, MarketDispositionTask, orphan CombatRuntime, and orphan MarketNoBuy."""
@@ -56,13 +59,30 @@ def cleanup_local_tables(*, retention_days: int = 7, max_rows: int = 20000,
         .values_list('id', flat=True)[:max_rows]
     )
 
-    # 4. Stale MarketNoBuy rows whose EquipmentInstance was pruned OR already sold (matches market_sync.py:175).
+    # 4. Stale MarketNoBuy rows: EquipmentInstance missing/sold (matches market_sync.py:175), OR aged (> retention)
+    #    and no longer listed on any active MarketListing (keeps active-listing declines 100% intact).
     live_equip = EquipmentInstance.objects.filter(pk=OuterRef('equipment_id'), sold=False)
-    nobuy_pks = list(
+    active_listed_eq_ids = {
+        str((item or {}).get('source', {}).get('equipment_id') or '')
+        for item in MarketListing.objects.filter(status='active').values_list('item', flat=True).iterator(chunk_size=1000)
+        if isinstance(item, dict) and isinstance(item.get('source'), dict) and item['source'].get('equipment_id')
+    }
+    orphan_nobuy_pks = list(
         MarketNoBuy.objects.annotate(_has_equip=Exists(live_equip))
         .filter(_has_equip=False)
         .values_list('id', flat=True)[:max_rows]
     )
+    rem_budget = max(0, max_rows - len(orphan_nobuy_pks))
+    unlisted_nobuy_pks = (
+        list(
+            MarketNoBuy.objects.annotate(_has_equip=Exists(live_equip))
+            .filter(_has_equip=True, decided_at__lt=cutoff_dt)
+            .exclude(equipment_id__in=active_listed_eq_ids)
+            .values_list('id', flat=True)[:rem_budget]
+        )
+        if rem_budget > 0 else []
+    )
+    nobuy_pks = [*orphan_nobuy_pks, *unlisted_nobuy_pks]
 
     if dry_run:
         return {
@@ -78,7 +98,7 @@ def cleanup_local_tables(*, retention_days: int = 7, max_rows: int = 20000,
         ticks_deleted = _batch_delete(MarketTick, tick_pks)
         disp_deleted = _batch_delete(MarketDispositionTask, disp_pks)
         runtime_deleted = _batch_delete(CombatRuntime, runtime_pks)
-        nobuy_deleted = delete_with_sync_state(MarketNoBuy, nobuy_pks)
+        nobuy_deleted = delete_with_sync_state(MarketNoBuy, nobuy_pks, cold_domain='market')
         if nobuy_deleted:
             refresh_market_checkpoints()
 

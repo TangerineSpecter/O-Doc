@@ -963,7 +963,16 @@ def archive_life_details(*, owner: str | None = None, retention_days: int = 14,
     item_rows = list(item_qs.order_by('scheduled_at', 'pk').values('id', 'owner_id', 'activity')[:max_rows])
     item_pks = [r['id'] for r in item_rows]
     fishing_life_owners = {r['owner_id'] for r in item_rows if r['activity'] == 'fishing' and r['owner_id']}
-    rev_pks = list(LifeRevision.objects.filter(item_id__in=item_pks).values_list('id', flat=True)) if item_pks else []
+    item_rev_pks = list(LifeRevision.objects.filter(item_id__in=item_pks).values_list('id', flat=True)) if item_pks else []
+    # Also prune aged LifeRevision schedule-diff logs on retained terminal LifeItems (e.g. lottery/reservation provenance).
+    aged_rev_qs = LifeRevision.objects.filter(
+        created_at__lt=cutoff_dt,
+        item__status__in=('completed', 'rest', 'done', 'skipped', 'cancelled', 'failed'),
+    )
+    if owner is not None:
+        aged_rev_qs = aged_rev_qs.filter(item__owner_id=owner)
+    aged_rev_pks = list(aged_rev_qs.order_by('created_at', 'pk').values_list('id', flat=True)[:max_rows])
+    rev_pks = list(dict.fromkeys([*item_rev_pks, *aged_rev_pks]))
 
     if dry_run:
         has_live_item = LifeItem.objects.filter(cycle_id=OuterRef('pk')).exclude(pk__in=item_pks)
