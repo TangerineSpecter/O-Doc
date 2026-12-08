@@ -9,7 +9,7 @@ from unittest.mock import patch
 from django.core import serializers
 from django.test import TestCase
 
-from .test_food import FoodExplorationTests
+from . import test_food
 from .models import CombatCatalog, CombatFact, CombatIntegrity, CombatProfile, EquipmentInstance, Exploration
 from .store import digest, install
 from .profiles import equip, ensure, adopt_catalog
@@ -20,12 +20,12 @@ from .sync import validate_source, metadata
 
 
 class FrozenHistoryTests(TestCase):
-    setUp = FoodExplorationTests.setUp
-    stock = FoodExplorationTests.stock
-    trip = FoodExplorationTests.trip
-    exported = FoodExplorationTests.exported
+    setUp = test_food.FoodExplorationTests.setUp
+    stock = test_food.FoodExplorationTests.stock
+    trip = test_food.FoodExplorationTests.trip
+    exported = test_food.FoodExplorationTests.exported
 
-    def legacy_fixture(self):
+    def legacy_fixture(self, *, use_released_catalog=False):
         run = self.trip()
         explorations.finish(run.pk, now=self.now + timedelta(seconds=15))
         from ..life_sync import checkpoint_all
@@ -33,19 +33,19 @@ class FrozenHistoryTests(TestCase):
         data = self.exported()
         data = [row for row in data if not (row['model'] == FACT and row['fields']['kind'] == 'checkpoint')]
         source = next(row for row in data if row['model'] == CATALOG)
-        old = copy.deepcopy(source)
-        old['pk'] = 'historical-rules'
-        old['fields']['created_at'] = '2020-01-01T00:00:00'
-        # The current bundled catalog uses a newer material price formula;
-        # the historical fixture must satisfy the historical catalog rules.
-        for material in old['fields']['tables']['materials']:
-            material['sale_price'] = str(Decimal('1') + Decimal('.04') * int(material['level']))
-        old['fields']['digest'] = digest(old['fields']['tables'])
-        data.append(old)
+        catalog_id = source['pk']
+        if not use_released_catalog:
+            old = copy.deepcopy(source)
+            catalog_id = old['pk'] = 'historical-rules'
+            old['fields']['created_at'] = '2020-01-01T00:00:00'
+            for material in old['fields']['tables']['materials']:
+                material['sale_price'] = str(Decimal('1') + Decimal('.04') * int(material['level']))
+            old['fields']['digest'] = digest(old['fields']['tables'])
+            data.append(old)
         for row in data:
             fields = row['fields']
             if row['model'] in (PROFILE, GEAR, RUN):
-                fields['catalog_id'] = old['pk']
+                fields['catalog_id'] = catalog_id
             if row['model'] == GEAR:
                 fields.pop('rules', None)
                 fields['snapshot'].pop('element', None)
@@ -274,7 +274,8 @@ class FrozenHistoryTests(TestCase):
         from ..cooking_catalog import catalog_for
         from ..life_config import config_for
         from ..cooking_quality_sync import metadata as cooking_metadata
-        data, _ = self.legacy_fixture()
+        # Keep the released catalog valid while exercising the older snapshot format.
+        data, _ = self.legacy_fixture(use_released_catalog=True)
         meta = {**metadata(data), **cooking_metadata(data), 'combat_schema_version': 7}
         manager = SyncManager()
         manager.apply_snapshot_data(data, meta)
@@ -288,7 +289,7 @@ class FrozenHistoryTests(TestCase):
         self.assertEqual(summary('admin')['frozen_residents'], 1)
         self.assertEqual(summary('stranger')['frozen_residents'], 0)
 
-    def test_repair_mode_rejects_frozen_tampering_before_any_restore(self):
+    def test_strict_restore_rejects_frozen_tampering_without_changing_local_data(self):
         from utils.sync_manager import SyncManager, SyncError
         self.trip()
         data = self.exported()
@@ -296,7 +297,7 @@ class FrozenHistoryTests(TestCase):
         before = CombatFact.objects.count()
         next(row for row in data if row['model'] == GEAR)['fields']['rules']['job_levels'] = {}
         with self.assertRaises(SyncError):
-            SyncManager().apply_snapshot_data(data, meta, integrity='repair')
+            SyncManager().apply_snapshot_data(data, meta)
         self.assertEqual(CombatFact.objects.count(), before)
         self.assertTrue(EquipmentInstance.objects.get(actor_id=self.agent.pk).rules['job_levels'])
 

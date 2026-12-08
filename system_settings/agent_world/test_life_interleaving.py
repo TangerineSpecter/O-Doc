@@ -9,7 +9,7 @@ from .life_energy import Commitment, forecast, allowance
 from .life_time import SHANGHAI, local_time, storage_time
 from .life_models import LifeConfig, LifeCycle, LifeItem, LifeInterleavingState
 from .life_config import DEFAULTS, ensure_profiles, validate_settings
-from .test_cooking import CookingTests
+from . import test_cooking
 
 
 class EnergyTimelineTests(SimpleTestCase):
@@ -36,7 +36,7 @@ class EnergyTimelineTests(SimpleTestCase):
 class IdleSchedulingTests(TestCase):
     def setUp(self):
         self.enterContext(patch('django.utils.timezone.now', return_value=datetime(2026, 10, 22, 8)))
-        CookingTests.setUp(self)
+        test_cooking.CookingTests.setUp(self)
         from system_settings.models import AgentExecutionLease, WorldActionRuntime
         AgentExecutionLease.objects.all().delete()
         WorldActionRuntime.objects.filter(pk='world').update(enabled=True, token='', until=None)
@@ -58,7 +58,7 @@ class IdleSchedulingTests(TestCase):
         ensure('admin', self.agent)
         from .inventory_stock import take_stock
         from .life_interleaving_candidates import build, selection_input
-        CookingTests.supply(self, quantity=8)
+        test_cooking.CookingTests.supply(self, quantity=8)
         with patch('system_settings.agent_world.life_interleaving_candidates.available_window', return_value=3600), \
              patch('system_settings.agent_world.life_interleaving_candidates.capacity',
                    return_value={'energy': 100, 'projection': {'safe': True}}):
@@ -82,7 +82,7 @@ class IdleSchedulingTests(TestCase):
         from .life_interleaving_candidates import build
         from .combat.models import CombatProfile, EquipmentInstance, CombatCatalog, CombatFact
         self.exploration_task()
-        CookingTests.supply(self, quantity=8)
+        test_cooking.CookingTests.supply(self, quantity=8)
         with patch('system_settings.agent_world.life_interleaving_candidates.available_window', return_value=3600), \
              patch('system_settings.agent_world.life_interleaving_candidates.capacity', return_value={'energy': 100, 'projection': {'safe': True}}):
             candidates, _, _ = build(self.config, self.agent, self.now)
@@ -149,7 +149,7 @@ class IdleSchedulingTests(TestCase):
         from .life_interleaving import process
         self.exploration_task()
         ensure('admin', self.agent)
-        CookingTests.supply(self, quantity=8)
+        test_cooking.CookingTests.supply(self, quantity=8)
         with patch('system_settings.agent_world.life_interleaving_candidates.available_window', return_value=3600), \
              patch('system_settings.agent_world.life_interleaving_candidates.capacity', return_value={'energy': 100, 'projection': {'safe': True}}), \
              patch('system_settings.agent_world.life_interleaving.choose', return_value='wait') as choose:

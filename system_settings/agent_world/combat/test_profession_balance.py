@@ -39,12 +39,11 @@ class ProfessionBalanceTests(unittest.TestCase):
         unit['id'] = name
         return unit
 
-    def test_catalog_validates_as_1_0_40_and_matches_local_catalog(self):
+    def test_released_catalog_matches_local_catalog(self):
         validate()
-        self.assertEqual(self.catalog.version, 'combat-1.0.40')
         path = Path(__file__).resolve().parents[3] / 'frontend_react/src/mocks/agentWorld/catalog.json'
         local = json.loads(path.read_text(encoding='utf-8'))['combat']
-        self.assertEqual(local['version'], 'combat-1.0.40')
+        self.assertEqual(local['version'], self.catalog.version)
         self.assertEqual(len(local['tables']['skillEffects']), len(self.catalog.tables['skill_effects']))
 
     def test_elementalist_and_mage_line_skills_are_untouched(self):

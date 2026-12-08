@@ -13,20 +13,20 @@ from .life_daily_facts import build, task_reason
 from .life_models import LifeConfig, LifeItem, LifeRevision
 from .life_time import SHANGHAI
 from .publish_schedule import repair_quota_failures, replan_if_blocked, replan_quota_intentions
-from .test_publish import PublicationTests as _Fixtures
+from . import test_publish
 
 
 @override_settings(USE_TZ=True)
 class PublishScheduleTests(TestCase):
-    quota_config = _Fixtures.quota_config
+    quota_config = test_publish.PublicationTests.quota_config
 
     def quota_post(self, title):
-        return _Fixtures.quota_post(self, title, created_at=self.now)
+        return test_publish.PublicationTests.quota_post(self, title, created_at=self.now)
 
     def setUp(self):
         self.now = datetime(2026, 11, 9, 10, tzinfo=SHANGHAI)
         self.enterContext(patch('django.utils.timezone.now', return_value=self.now))
-        _Fixtures.setUp(self)
+        test_publish.PublicationTests.setUp(self)
         WorldActionRuntime.objects.filter(pk='world').update(enabled=True)
         self.task.prompt = '发帖专用要求'
         self.task.publish_config = self.quota_config(quota_total=1)

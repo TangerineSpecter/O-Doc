@@ -133,25 +133,25 @@ class LifeTests(TestCase):
         import copy
         import hashlib
         import json
+        from django.apps import apps
+        from django.core import serializers
         from django.core.serializers.json import DjangoJSONEncoder
         from utils.sync_manager import SyncManager, SyncError
-        from . import life_models
         from .life_snapshot import MODELS, validate_source
 
         stamp = NOW.replace(microsecond=123)
         item = self.item(original_at=stamp, scheduled_at=stamp)
         manager = SyncManager()
         data = manager.build_snapshot_data()
-        from django.core import serializers
+        models = {name: apps.get_model('system_settings', name) for name in MODELS}
         legacy_rows = {}
-        for name in MODELS:
-            for row in json.loads(serializers.serialize('json', getattr(life_models, name).objects.all())):
+        for model in models.values():
+            for row in json.loads(serializers.serialize('json', model.objects.all())):
                 legacy_rows[(row['model'], row['pk'])] = row
         data = [legacy_rows.get((row['model'], row['pk']), row) for row in data]
         # 按旧版数据库指纹算法生成真实旧摘要，日期字符串保留导出的 .000。
         legacy_hashes = {}
-        for name in MODELS:
-            model = getattr(life_models, name)
+        for name, model in models.items():
             query = model.objects.filter(pk='admin') if name == 'LifeConfig' else (
                 model.objects.filter(item__owner_id='admin') if name == 'LifeRevision'
                 else model.objects.filter(owner_id='admin'))

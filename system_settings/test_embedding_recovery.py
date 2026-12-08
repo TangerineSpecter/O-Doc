@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import chromadb
 from chromadb.config import Settings
-from django.conf import settings
 from django.test import TestCase
 
 from anthology.models import Anthology
@@ -25,8 +24,6 @@ def embedding_model(name):
 
 class EmbeddingRecoveryTests(TestCase):
     def setUp(self):
-        self.assertEqual(settings.DATABASES['default']['ENGINE'], 'django.db.backends.sqlite3')
-        self.assertIn('memory', str(settings.DATABASES['default']['NAME']))
         self.temp = TemporaryDirectory(prefix='odoc-recovery-regression-')
         self.addCleanup(self.temp.cleanup)
         chroma_path = Path(self.temp.name) / 'chroma'

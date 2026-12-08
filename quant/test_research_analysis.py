@@ -29,6 +29,10 @@ def result():
 
 class AnalysisTests(TestCase):
     def setUp(self):
+        # These tests run workers synchronously inside Django's TestCase transaction.
+        # Worker connection cleanup belongs to the background thread in production.
+        for worker in ('quant.worker', 'quant.experiments.worker', 'quant.native_python.worker'):
+            self.enterContext(patch(f'{worker}.close_old_connections'))
         # These fixtures describe frozen v25/v28 outputs and legacy restores.
         # New algorithm workflows have their own end-to-end source tests.
         self.workflow_defaults = patch.multiple('quant.workflows.contracts', VERSION=25, INCREMENTAL_VERSION=28)

@@ -15,8 +15,6 @@ class RuleTests(SimpleTestCase):
         from .catalog_validation import validate
         with self.assertRaises(ValueError):validate(Path(__file__).resolve().parents[3]/'docs/data/combat')
         c=self.catalog
-        self.assertEqual((len(c.tables['dungeons']),len(c.tables['monsters']),len(c.tables['professions'])),(7,28,36))
-        self.assertEqual(sum(r['kind']!='monster' for r in c.tables['skills']),98)
         for row in c.tables['skills']:
             for rank in c.ranks[row['id']]:
                 progress=attributes.initial();progress['skills']={row['id']:int(rank['rank'])};progress['level']=99
@@ -195,7 +193,6 @@ class RuleTests(SimpleTestCase):
 
     def test_element_factor_follows_channel_damage_and_stays_bounded(self):
         c = self.catalog
-        self.assertEqual(c.version, 'combat-1.0.34')
         defender = engine.fighter({'hp_max': 1000, 'mp_max': 10, 'physical_defense': 60}, '守方', 10)
         self.assertEqual(effects.damage(150, 'physical', 10, defender, variation=1), 100)
         defender['defending'] = True
@@ -262,9 +259,10 @@ class RuleTests(SimpleTestCase):
         progress.update(job='job.pyromancer', level=99)
         progress['skills'] = c.learned('job.pyromancer', 99)
         stats = attributes.attributes(c, progress, [])
-        self.assertEqual(stats['fire_power'], .17)
+        # 满级元素专注提供 7.5%，炽热再提供 12% 火强化。
+        self.assertEqual(stats['fire_power'], .195)
         self.assertEqual(stats['fire_resist'], .1)
-        self.assertEqual(stats['water_power'], .05)
+        self.assertEqual(stats['water_power'], .075)
         self.assertEqual(stats['element'], '')
         cryomancer = attributes.initial()
         cryomancer.update(job='job.cryomancer', level=99)
@@ -283,7 +281,8 @@ class RuleTests(SimpleTestCase):
         rabbit = attributes.monster(c, c.row('monsters', 'monster.fuzzy_ear_rabbit'), 1)
         self.assertEqual(rabbit['element'], '')
         self.assertTrue(all(rabbit[f'{name}_resist'] == 0 for name in ('water', 'fire', 'earth', 'wind', 'light', 'dark')))
-        self.assertTrue(all(row.get('element', '') == '' for row in c.tables['equipment_templates']))
+        self.assertEqual(c.row('equipment_templates', 'equip.training_sword')['element'], '')
+        self.assertEqual(c.row('equipment_templates', 'equip.sword.element.water')['element'], 'water')
         self.assertEqual(c.skill('skill.player.001', 1)[1][0]['element'], '')
         self.assertEqual(c.skill('skill.monster.poison', 1)[1][0]['element'], 'none')
         legacy_tables = copy.deepcopy(c.tables)

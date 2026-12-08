@@ -4,7 +4,8 @@ import json
 from unittest.mock import patch
 from django.test import TestCase
 from rest_framework.exceptions import ValidationError
-from quant.test_experiment_reviews import ExperimentReviewTests, response
+from quant import test_experiment_reviews
+from quant.test_experiment_reviews import response
 from quant.experiments.review_evidence import for_result, for_run
 from quant.experiments.review_contract import validate_review
 from quant.experiments.worker import execute as calculate
@@ -36,12 +37,12 @@ def proposed(result, option=0):
 
 
 class ExperimentProposalTests(TestCase):
-    setUp = ExperimentReviewTests.setUp
-    collect = ExperimentReviewTests.collect
-    publish = ExperimentReviewTests.publish
-    prepare = ExperimentReviewTests.prepare
-    start = ExperimentReviewTests.start
-    ready = ExperimentReviewTests.ready
+    setUp = test_experiment_reviews.ExperimentReviewTests.setUp
+    collect = test_experiment_reviews.ExperimentReviewTests.collect
+    publish = test_experiment_reviews.ExperimentReviewTests.publish
+    prepare = test_experiment_reviews.ExperimentReviewTests.prepare
+    start = test_experiment_reviews.ExperimentReviewTests.start
+    ready = test_experiment_reviews.ExperimentReviewTests.ready
 
     def reviewed(self, option=0):
         request, run = self.ready()

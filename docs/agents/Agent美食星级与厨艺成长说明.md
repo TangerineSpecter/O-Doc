@@ -90,7 +90,7 @@
 
 - 后端规则：`system_settings/agent_world/cooking_catalog.py`、`cooking_quality.py`、`cooking_plan.py`、`cooking_materials.py`、`cooking_service.py`、`cooking_runner.py`、`cooking_quality_sync.py`。
 - 前端：`frontend_react/src/components/Cooking/`、`frontend_react/src/hooks/useCooking.ts`、`frontend_react/src/api/cooking.ts`、`frontend_react/src/types/api/cooking.ts`；界面决策流程与 `(i)` 说明配置见 `frontend_react/src/components/AgentWorld/decisionProcessGuides.ts`（业务逻辑变动时须同步更新）。
-- 生活活动、库存、市场和 WebDAV 的通用约束分别见[统一生活执行说明](./Agent世界统一生活执行说明.md)、[市场与交易说明](./Agent世界市场与交易一期说明.md)和[数据同步逻辑说明](../数据同步逻辑说明.md)。
+- 生活活动、库存、市场和 WebDAV 的通用约束分别见[统一生活执行说明](./Agent世界统一生活执行说明.md)、[市场与交易说明](./Agent市场日规划与小时执行说明.md)和[数据同步逻辑说明](../数据同步逻辑说明.md)。
 
 ## 相关历史记录
 
@@ -101,4 +101,4 @@
 
 ## 市场用途目标保护（2026-11-06）
 
-自动市场统一保护炼金、烹饪计划、提交中冻结材料、探索预约补给及有效锻造目标；同用途备用目标与已排需求取较大值，不重复相加。锻造目标未凑齐时保护已有材料，完成或失效释放；已完成制作不再占用。备用目标约束出售/挂牌，不阻止对应制作活动消费，也不自动生成采购。星级原料先尊重已确认制作的用料策略，再按库存策略保留备用，最后处理超量。规则及代码入口见[市场用途目标](./Agent市场日规划与小时执行说明.md#二按用途保留目标与每日复核2026-11-06)。
+市场出售及挂牌前复核库存与制作承诺，完整的保护顺序和数量算法见[市场用途目标](./Agent市场日规划与小时执行说明.md#二按用途保留目标与每日复核2026-11-06)。

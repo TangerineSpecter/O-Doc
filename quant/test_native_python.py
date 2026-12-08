@@ -4,7 +4,7 @@ import json
 from unittest.mock import patch
 from django.test import TestCase
 from django.contrib.auth import get_user_model
-from quant.test_factor_comparisons import FactorComparisonIntegrationTests as Fixtures
+from quant import test_factor_comparisons
 from quant.test_feedback import response
 from quant.models import NativePythonRequest,NativePythonResult,NativePythonJob,AIRun,SourceRevision
 from quant.native_python.runtime import PROTOCOL,LIMITS,RuntimeUnavailable,command
@@ -26,10 +26,10 @@ def environment():
 
 
 class NativePythonTests(TestCase):
-    setUp=Fixtures.setUp
-    publish=Fixtures.publish
-    dataset=Fixtures.dataset
-    side=staticmethod(Fixtures.side)
+    setUp=test_factor_comparisons.FactorComparisonIntegrationTests.setUp
+    publish=test_factor_comparisons.FactorComparisonIntegrationTests.publish
+    dataset=test_factor_comparisons.FactorComparisonIntegrationTests.dataset
+    side=staticmethod(test_factor_comparisons.FactorComparisonIntegrationTests.side)
 
     def prepare(self,*,analyze=False):
         candidate=self.publish('native_python_source0001');dataset=self.dataset()

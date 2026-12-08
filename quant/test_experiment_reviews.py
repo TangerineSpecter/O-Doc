@@ -4,7 +4,7 @@ import json
 from unittest.mock import patch
 from django.test import TestCase, override_settings
 from rest_framework.exceptions import ValidationError
-from quant.test_experiment_jobs import ExperimentJobsTests
+from quant import test_experiment_jobs
 from quant.experiments.worker import execute as calculate
 from quant.experiments.reviews import auto_review, start_review
 from quant.experiments.review_evidence import for_result
@@ -63,11 +63,11 @@ def selection_response():
 
 
 class ExperimentReviewTests(TestCase):
-    setUp = ExperimentJobsTests.setUp
-    collect = ExperimentJobsTests.collect
-    publish = ExperimentJobsTests.publish
-    prepare = ExperimentJobsTests.prepare
-    start = ExperimentJobsTests.start
+    setUp = test_experiment_jobs.ExperimentJobsTests.setUp
+    collect = test_experiment_jobs.ExperimentJobsTests.collect
+    publish = test_experiment_jobs.ExperimentJobsTests.publish
+    prepare = test_experiment_jobs.ExperimentJobsTests.prepare
+    start = test_experiment_jobs.ExperimentJobsTests.start
 
     def ready(self):
         self.prepare()

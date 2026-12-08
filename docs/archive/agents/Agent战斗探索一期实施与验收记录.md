@@ -112,9 +112,7 @@ Boss 核心场景使用战士路径、推荐 Boss 区间中值等级、均衡风
 
 2026-10-13 预算边界修正：迷宫探索不预留生活预算；可选药剂按未被其他安排预留的真实余额购买。余额不足时减少采购与携带数量，继续按现有库存出发。此规则取代本记录中将 exploration 归为生活预算消费活动的早期实现；未新增字段或同步格式。
 
-浏览器验收可启动 `scripts/combat_design/acceptance_server.py --port 11809`，另在 frontend_react 使用 ODOC_API_PROXY 指向该端口启动 Vite；`scripts/fixtures/combat.html` 是独立测试入口。执行 `scripts/combat_design/test_ui.cjs`，通过 PLAYWRIGHT_MODULE/NODE_PATH 指定已有 Playwright，CHROME_PATH 指定 Chrome。脚本使用隔离服务器生成的测试凭据，仅监听本地接口。长历史滚动测试使用一致版本的响应夹具，其余准备、后台回合、关闭/重开、召回和历史读取使用真实后端业务路径。真实模型/WebDAV 未被浏览器测试调用。
-
-统一图鉴验收使用同一隔离服务，运行 `scripts/combat_design/test_catalog_ui.cjs`，访问实际 `/agent-world` 页面。已验证桌面 1440×1000、窄屏 390×844、单一图鉴入口及 SVG、仅一个外层弹窗、真实物品与食谱数据、五个冒险分类无「全部」、一级/二级切换保留筛选和滚动、嵌套图标编辑、键盘焦点、接口失败/重试与关闭。类型检查、图鉴新模块的定向 lint 和生产构建通过；图鉴移出后的冒险准备/观察/召回/换装/历史浏览器回归也通过。
+当时的浏览器验收使用临时 SQLite、独立战斗页面和模拟模型。前后端核对了探索准备、后台回合、关闭后重开、召回、历史读取，以及统一图鉴的宽窄屏、筛选、滚动、焦点与错误重试。该一次性验收工具链已移除；当前前端回归可通过 `sh dev.sh local` 进入 Agent 世界，组队模拟和观察游标可运行 `npm run test:parties`，服务端结算和恢复由 PostgreSQL 下的战斗领域测试覆盖。
 
 2026-10-13 职业迷宫加成：生活职业可配置普通装备掉落率百分点、迷宫材料产量百分比和装备额度间隔缩短百分比。普通与精英怪的装备概率为目录基础概率加百分点并封顶 100%，出装备会占用同时可用的一次材料机会；装备品质分布不变，Boss 保留原有保底规则。材料加成作用于掉落表抽出的数量，不足 1 件的余数按居民和材料 ID 跨次累计。装备额度间隔按基础间隔乘以（1－缩短比例）计算，存量最多保留 1 个。出发时冻结有效职业加成到探索快照和 depart 事实，职业更新不改变进行中的探索。三个 `WorldProfession` 字段和 `CombatProfile.loot_progress` 继续纳入现有 WebDAV 快照；迁移为 `system_settings.0070_worldprofession_maze_bonuses`。
 

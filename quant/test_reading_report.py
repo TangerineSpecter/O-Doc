@@ -3,14 +3,14 @@ import json
 from django.test import SimpleTestCase
 from quant.research.contracts import digest
 from quant.test_research_analysis import result
-from quant.test_stage_reuse import StageInputTests
+from quant import test_stage_reuse
 from quant.workflows.prompts import prompt
 from quant.workflows.stage_reuse import request
 
 
 class ReadingReportTests(SimpleTestCase):
     def setUp(self):
-        self.source, self.outputs, self.plan, self.vocabulary = StageInputTests().inputs()
+        self.source, self.outputs, self.plan, self.vocabulary = test_stage_reuse.StageInputTests().inputs()
         data = result()
         self.outputs.update(
             identify={key: data[key] for key in ('title', 'kind', 'tags', 'source_facts')},
