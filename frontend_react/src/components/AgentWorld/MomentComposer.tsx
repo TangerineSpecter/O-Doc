@@ -18,7 +18,7 @@ export default function MomentComposer({onPublished}: {onPublished: () => void})
         try {
             for (const file of Array.from(files)) {
                 if (!file.type.startsWith('image/')) throw new Error('请选择图片');
-                const row = await uploadResource(file, 'content');
+                const row = await uploadResource(file, 'content', {agentImage: true});
                 setImages(v => [...new Set([...v, row.id])]);
             }
         } catch (e) {setError(e instanceof Error ? e.message : '上传失败');}

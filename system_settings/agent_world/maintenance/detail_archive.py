@@ -8,6 +8,7 @@ from django.db.models import Exists, OuterRef, Q
 from django.db.models.fields.json import KT
 from django.utils import timezone
 
+from article.models import Article
 from system_settings.models import AgentActivity, AgentRunRecord, WorldAction
 from system_settings.sync_state import canonical_hash, record_bulk_change
 from ..alchemy_sync import checkpoint_all as checkpoint_alchemy
@@ -335,12 +336,43 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
         FishingProfile.objects.filter(**({'owner_id': owner} if owner is not None else {})).values_list('owner_id', 'pk')
     )
 
+    # Identify aged sealed `reprice` transactions (price-edit logs with zero stock/money delta) so they can be
+    # trimmed from surviving MarketListing.operation_keys and retired along with their empty aged MarketSessions.
+    retire_reprice_pks: list[str] = []
+    reprice_fishing_owners: set[str] = set()
+    if listing_ids is None:
+        reprice_qs = MarketTransaction.objects.filter(
+            operation__kind='reprice',
+            created_at__lt=cutoff_dt,
+        ).exclude(session__status='active')
+        if owner is not None:
+            reprice_qs = reprice_qs.filter(owner_id=owner)
+        reprice_candidates: list[dict] = []
+        for row in reprice_qs.order_by('created_at', 'pk').values('id', 'owner_id', 'created_at', 'result').iterator(chunk_size=2000):
+            tid = str(row['id'])
+            if tid in protected_tx_ids:
+                continue
+            reprice_candidates.append(row)
+            if len(reprice_candidates) >= max_rows:
+                break
+        sealed_reprices = _sealed_owner_days(
+            [(r['owner_id'], local_time(r['created_at']).date()) for r in reprice_candidates], dry_run=dry_run,
+        )
+        for row in reprice_candidates:
+            if local_time(row['created_at']).date() in sealed_reprices.get(row['owner_id'], set()):
+                retire_reprice_pks.append(row['id'])
+                res = row['result'] if isinstance(row['result'], dict) else {}
+                if res.get('fishing_sku'):
+                    reprice_fishing_owners.add(row['owner_id'])
+    retire_reprice_set = {str(pk) for pk in retire_reprice_pks}
+
     retire_listing_pks: list[str] = []
     retire_listing_tx_pks: list[str] = []
     combat_material_deltas: dict[str, Counter] = {}
     fishing_stock_deltas: dict[tuple[str, str], Counter] = {}
-    fishing_touched_owners: set[str] = set()
-    budget_left = max(1, int(max_rows))
+    fishing_touched_owners: set[str] = set(reprice_fishing_owners)
+    budgeted_tx_ids = set(retire_reprice_set)
+    budget_left = max(0, max(1, int(max_rows)) - len(budgeted_tx_ids))
 
     for lid, lrow in sorted(listing_by_id.items(), key=lambda kv: (kv[1]['updated_at'] or cutoff_dt, kv[0])):
         sku = str(((lrow.get('item') or {}).get('source') or {}).get('sku') or '')
@@ -357,7 +389,7 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
         )
         linked_txs = sorted(tx_by_listing.get(lid, set()))
         if not is_candidate:
-            protected_tx_ids.update(linked_txs)
+            protected_tx_ids.update(tid for tid in linked_txs if tid not in retire_reprice_set)
             continue
 
         # Every linked MarketTransaction must also be eligible to retire atomically with the listing.
@@ -400,10 +432,12 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
                 delta = -qty if meta['kind'] == 'list' else qty
                 group_deltas.append((meta['actor_id'], sku, delta))
 
-        if can_retire_group and (len(linked_txs) <= budget_left or not linked_txs):
+        new_tx_ids = set(linked_txs) - budgeted_tx_ids
+        if can_retire_group and len(new_tx_ids) <= budget_left:
             retire_listing_pks.append(lid)
             retire_listing_tx_pks.extend(linked_txs)
-            budget_left = max(0, budget_left - len(linked_txs))
+            budgeted_tx_ids.update(new_tx_ids)
+            budget_left -= len(new_tx_ids)
             for actor_id, mat_sku, delta in group_deltas:
                 combat_material_deltas.setdefault(actor_id, Counter())[mat_sku] += delta
             for oid, actor_id, fsku, delta in group_fishing_deltas:
@@ -411,7 +445,7 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
             if group_touches_fishing:
                 fishing_touched_owners.add(lrow['owner_id'])
         else:
-            protected_tx_ids.update(linked_txs)
+            protected_tx_ids.update(tid for tid in linked_txs if tid not in retire_reprice_set)
 
     # Protect listing-kind txs ONLY when their MarketListing still survives; orphan txs whose listing was already
     # pruned (e.g. pre-v1.7.6) are eligible to retire and heal stock_validation.py.
@@ -433,13 +467,13 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
             budget_left -= 1
 
     # Collect non-listing aged sealed MarketTransaction rows (including foldable fishing buy_shop/sell trades).
-    retire_listing_tx_set = set(retire_listing_tx_pks) | set(orphan_listing_tx_pks)
+    retire_listing_tx_set = set(retire_listing_tx_pks) | set(orphan_listing_tx_pks) | retire_reprice_set
     other_tx_pks: list[str] = []
     if budget_left > 0 and listing_ids is None:
         tx_qs = (
             MarketTransaction.objects.filter(created_at__lt=cutoff_dt)
             .exclude(session__status='active')
-            .exclude(Q(operation__has_key='kind') & Q(operation__kind__in=listing_kinds))
+            .exclude(Q(operation__has_key='kind') & Q(operation__kind__in=(*listing_kinds, 'reprice')))
         )
         if owner is not None:
             tx_qs = tx_qs.filter(owner_id=owner)
@@ -478,7 +512,7 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
                     fishing_touched_owners.add(r['owner_id'])
 
     # Deduplicate while preserving deterministic order.
-    tx_pks = list(dict.fromkeys([*retire_listing_tx_pks, *orphan_listing_tx_pks, *other_tx_pks]))
+    tx_pks = list(dict.fromkeys([*retire_listing_tx_pks, *orphan_listing_tx_pks, *retire_reprice_pks, *other_tx_pks]))
 
     # Collect aged sealed MarketPlan & MarketGoal rows (daily plans older than cutoff_day).
     retire_plan_pks: list[str] = []
@@ -593,7 +627,28 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
         for aid, ledger_pks in sorted(coupled_ledgers_by_agent.items()):
             ledgers_folded += fold_agent_ledger_rows_in_tx(aid, ledger_pks, cutoff_dt)
 
-        # 3. Delete retiring MarketBatch, MarketTransaction, MarketListing, MarketGoal, and MarketPlan rows.
+        # 3. Trim retired reprice keys from surviving listings, then delete retiring Market rows.
+        listings_trimmed = 0
+        if retire_reprice_set:
+            surviving_listing_ids = [
+                lid for lid, lrow in listing_by_id.items()
+                if lid not in retire_listing_set
+                and any(str(k) in retire_reprice_set for k in (lrow.get('operation_keys') or ()))
+            ]
+            if surviving_listing_ids:
+                to_trim = list(MarketListing.objects.filter(pk__in=surviving_listing_ids))
+                updated_listings = []
+                for listing in to_trim:
+                    keys = listing.operation_keys if isinstance(listing.operation_keys, list) else []
+                    trimmed = [k for k in keys if str(k) not in retire_reprice_set]
+                    if len(trimmed) != len(keys):
+                        listing.operation_keys = trimmed
+                        updated_listings.append(listing)
+                if updated_listings:
+                    MarketListing.objects.bulk_update(updated_listings, ['operation_keys'], batch_size=500)
+                    record_bulk_change(MarketListing.objects.filter(pk__in=[row.pk for row in updated_listings]))
+                    listings_trimmed = len(updated_listings)
+
         batch_deleted = delete_with_sync_state(MarketBatch, retire_batch_pks, cold_domain='market')
         tx_deleted = delete_with_sync_state(MarketTransaction, tx_pks, cold_domain='market')
         listing_deleted = delete_with_sync_state(MarketListing, retire_listing_pks, cold_domain='market')
@@ -662,7 +717,7 @@ def archive_market_details(*, owner: str | None = None, retention_days: int = 14
         sess_deleted = delete_with_sync_state(MarketSession, sess_pks, cold_domain='market')
 
         # 5. Refresh integrity checkpoints ONCE after batch deletion inside suspend_tracking().
-        if tx_deleted or listing_deleted or sess_deleted or batch_deleted or plan_deleted or goal_deleted or batches_trimmed:
+        if tx_deleted or listing_deleted or sess_deleted or batch_deleted or plan_deleted or goal_deleted or batches_trimmed or listings_trimmed:
             refresh_market_checkpoints()
             checkpoint_cooking()
             checkpoint_alchemy()
@@ -1046,6 +1101,9 @@ def archive_world_actions(*, owner: str | None = None, retention_days: int = 7, 
             protected_action_ids.update(
                 WorldAction.objects.filter(record_id__in=agentless_record_ids).values_list('id', flat=True)
             )
+    published_post = Article.objects.filter(
+        pk=OuterRef('published_post_id'), author=OuterRef('published_post_owner'),
+    ).exclude(agent_post_creator_id='')
 
     qs = (
         WorldAction.objects.filter(
@@ -1063,8 +1121,20 @@ def archive_world_actions(*, owner: str | None = None, retention_days: int = 7, 
         .exclude(snapshot__has_key='cooking_energy')
         .exclude(snapshot__has_key='alchemy')
         .exclude(snapshot__has_key='alchemy_energy')
-        .alias(fishing_trip_id=KT('result__fishing_trip_id'))
-        .exclude(fishing_trip_id__in=FishingTrip.objects.order_by().values('pk'))
+        .alias(
+            fishing_trip_id=KT('result__fishing_trip_id'),
+            market_session_id=KT('result__session_id'),
+            published_post_id=KT('result__post_id'),
+            published_post_owner=KT('snapshot__config__owner_id'),
+        )
+        .exclude(
+            Q(status='success', snapshot__draft__has_key='source_urls', snapshot__has_key='materials')
+            & Exists(published_post)
+        )
+        .filter(
+            ~Exists(FishingTrip.objects.filter(pk=OuterRef('fishing_trip_id'))),
+            ~Exists(MarketSession.objects.filter(pk=OuterRef('market_session_id'))),
+        )
         .exclude(result__has_key='fishing_event_id', result__fishing_trip_id__isnull=True)
     )
     if owner is not None:

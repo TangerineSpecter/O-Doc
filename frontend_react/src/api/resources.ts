@@ -1,3 +1,4 @@
+import type {ResourceCompressionResult} from '../types/api/resources';
 import request from '../utils/request';
 import type { 
     ArticleSource, 
@@ -27,6 +28,10 @@ export const getResources = (params: GetResourcesParams) => {
     return request.get<any, ResourceListResponse>('/resource/list', {params});
 };
 
+export const compressResource = (resourceId: string) => {
+    return request.post<unknown, ResourceCompressionResult>(`/resource/compress/${encodeURIComponent(resourceId)}`, undefined, {timeout: 120_000});
+};
+
 // 删除资源接口
 export const deleteResource = (resourceId: string) => {
     return request.delete<any, void>(`/resource/delete/${resourceId}`);
@@ -38,10 +43,11 @@ export const downloadResource = (resourceId: string, signal?: AbortSignal) => {
 };
 
 // 上传资源接口
-export const uploadResource = (file: File, sourceType: string = 'content') => {
+export const uploadResource = (file: File, sourceType: string = 'content', options?: {agentImage?: boolean}) => {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('source_type', sourceType);
+    if (options?.agentImage) formData.append('agent_image', 'true');
     return request.post<any, ResourceUploadResponse>('/resource/upload', formData, {
         headers: {
             'Content-Type': 'multipart/form-data',

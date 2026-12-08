@@ -190,7 +190,8 @@ class ImageGenerationLifecycleTests(ImageGenerationOptionsTests):
             self.assertIsNone(error)
             self.assertEqual(done['status'], 'succeeded')
             asset = Asset.objects.get(pk=done['asset_id'])
-            self.assertEqual(asset.original_name, '生成图片.png')
+            self.assertEqual(asset.original_name, '生成图片.webp')
+            self.assertEqual(asset.metadata['image_compression']['original_size'], len(self.image.content))
             from pathlib import Path
             self.assertTrue((Path(self.media.name) / asset.file_path).is_file())
             again, error = call_mcp_tool(self.server, 'get_image_generation_result', {'task_id': result['task_id']})

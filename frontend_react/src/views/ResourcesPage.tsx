@@ -12,6 +12,8 @@ import {
     BookOpen, Maximize2, Sparkles, Bot, Package
 } from 'lucide-react';
 import ImageLightboxModal from '../components/common/ImageLightboxModal';
+import {useResourceCompression} from '../hooks/useResourceCompression';
+import ResourceCompressionDialog from '../components/Resources/ResourceCompressionDialog';
 import PendingArticleIllustrations from '../components/Resources/PendingArticleIllustrations';
 
 import {getResources, deleteResource, downloadResource, ResourceItem, GetResourcesParams, FormattedSize} from '../api/resources';
@@ -67,6 +69,7 @@ export default function ResourcesPage() {
     const [page, setPage] = useState(1);
     const [isLoading, setIsLoading] = useState(false);
     const [hasMore, setHasMore] = useState(true);
+    const [loadError, setLoadError] = useState(false);
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [totalCount, setTotalCount] = useState(0);
     const [formattedTotalSize, setFormattedTotalSize] = useState<FormattedSize>({size: 0, unit: 'B'});
@@ -114,6 +117,7 @@ export default function ResourcesPage() {
     // 获取资源列表数据
     const fetchResources = async (pageNum: number) => {
         const currentVersion = filterVersion.current;
+        setLoadError(false);
         try {
             const params: GetResourcesParams = {
                 page: pageNum,
@@ -143,12 +147,25 @@ export default function ResourcesPage() {
 
         } catch (error) {
             console.error('Failed to fetch resources:', error);
-            if (filterVersion.current !== currentVersion) return;
+            if (filterVersion.current === currentVersion) setLoadError(true);
         } finally {
-            setIsLoading(false);
-            isLoadingRef.current = false;
+            if (filterVersion.current === currentVersion) {
+                setIsLoading(false);
+                isLoadingRef.current = false;
+            }
         }
     };
+
+    const compression = useResourceCompression(async () => {
+        filterVersion.current += 1;
+        isLoadingRef.current = true;
+        setIsLoading(true);
+        setSelectedIds(new Set());
+        await fetchResources(1);
+    });
+    const compressibleSelection = visibleData.filter(file =>
+        selectedIds.has(file.id) && file.canCompress && file.fileExists,
+    );
 
     const loadMore = useCallback(() => {
         if (isLoadingRef.current || !hasMore) return;
@@ -447,10 +464,12 @@ export default function ResourcesPage() {
                 </div>
             )}
 
+            <ResourceCompressionDialog compression={compression} />
+
             {/* Batch Actions Bar */}
             {selectedIds.size > 0 && (
                 <div
-                    className="fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] sm:w-auto max-w-lg bg-slate-900 text-white px-3 sm:px-4 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl shadow-2xl flex items-center justify-between sm:justify-start gap-2 sm:gap-6 z-50 animate-in slide-in-from-bottom-6 duration-300"
+                    className="fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] sm:w-max max-w-lg bg-slate-900 text-white px-3 sm:px-4 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl shadow-2xl flex flex-wrap items-center justify-between sm:flex-nowrap sm:justify-start gap-2 sm:gap-4 z-50 animate-in slide-in-from-bottom-6 duration-300"
                     onMouseDown={e => e.stopPropagation()}>
                     <div className="flex items-center gap-2 sm:gap-3 text-xs sm:text-sm font-medium">
                         <span
@@ -458,9 +477,15 @@ export default function ResourcesPage() {
                         <span className="whitespace-nowrap">已选择</span>
                     </div>
                     <div className="h-4 w-px bg-slate-700 hidden sm:block"></div>
-                    <div className="flex items-center gap-1.5 sm:gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                         <button onClick={toggleSelectAll}
                                 className="px-2 sm:px-3 py-1.5 hover:bg-white/10 rounded-lg text-xs transition-colors whitespace-nowrap">{selectedIds.size === visibleData.length ? '取消全选' : '全选'}</button>
+                        {compressibleSelection.length > 0 && (
+                            <button
+                                onClick={() => compression.open(compressibleSelection)}
+                                className="rounded-lg bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
+                            >压缩图片</button>
+                        )}
                         <button onClick={handleBatchDownload}
                                 className="flex items-center gap-1 px-2.5 sm:px-3 py-1.5 bg-blue-600 hover:bg-blue-700 rounded-lg text-xs font-bold transition-colors shadow-sm whitespace-nowrap">
                             <Download className="w-3.5 h-3.5"/> 批量下载
@@ -545,6 +570,11 @@ export default function ResourcesPage() {
                                 <div>
                                     <span className="text-slate-400">大小：</span>
                                     <span className="font-medium text-slate-700 ml-1">{formatFileSize(previewFile.size)}</span>
+                                    {previewFile.compression && (
+                                        <div className="mt-1 font-medium text-emerald-700">
+                                            {previewFile.compression.mode === 'lossless' ? '无损压缩' : '已压缩'} · 原图 {formatFileSize(previewFile.compression.originalSize)}
+                                        </div>
+                                    )}
                                 </div>
                                 <div>
                                     <span className="text-slate-400">上传时间：</span>
@@ -789,6 +819,15 @@ export default function ResourcesPage() {
                 {/* File Grid */}
                 {isLoading && visibleData.length === 0 ? (
                     <PageLoading message="正在加载资源库..." minHeight="min-h-[380px]" />
+                ) : loadError && visibleData.length === 0 ? (
+                    <div role="alert" className="flex flex-col items-center gap-2 rounded-xl border border-slate-200 bg-white py-16">
+                        <p className="text-sm text-slate-700">资源加载失败</p>
+                        <button type="button" className="text-sm font-medium text-orange-600" onClick={() => {
+                            isLoadingRef.current = true;
+                            setIsLoading(true);
+                            void fetchResources(1);
+                        }}>重新加载</button>
+                    </div>
                 ) : visibleData.length > 0 ? (
                     <div ref={gridContainerRef}
                          className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5 sm:gap-3 animate-in fade-in duration-200">
@@ -808,12 +847,14 @@ export default function ResourcesPage() {
                                     className={`resource-card group relative bg-white rounded-xl border transition-all duration-200 cursor-pointer flex flex-col select-none ${isSelected ? 'border-orange-500 ring-1 ring-orange-500 bg-orange-50/5 shadow-md' : 'border-slate-200 hover:border-orange-300 hover:shadow-md'}`}
                                 >
                                     {/* 多选勾选框：多选模式下常驻可见；普通模式桌面hover可见 */}
-                                    <div className={`absolute top-2 left-2 z-20 ${isSelectMode || isSelected ? 'block' : 'opacity-0 group-hover:opacity-100 sm:block'}`} onClick={(e) => toggleSelection(e, file.id)}>
+                                    <button type="button" aria-label={`选择 ${file.name}`} aria-pressed={isSelected}
+                                            className={`absolute top-2 left-2 z-20 ${isSelectMode || isSelected ? 'block' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 sm:block'}`}
+                                            onClick={(e) => toggleSelection(e, file.id)}>
                                         <div
                                              className={`w-4 h-4 rounded border flex items-center justify-center transition-all ${isSelected ? 'bg-orange-500 border-orange-500 text-white' : 'bg-white/90 border-slate-300 text-transparent hover:border-orange-400'}`}>
                                             <CheckCircle2 className="w-3 h-3"/>
                                         </div>
-                                    </div>
+                                    </button>
 
                                     {/* 右上角状态或操作 */}
                                     <div className="absolute top-2 right-2 z-20 flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
@@ -875,7 +916,15 @@ export default function ResourcesPage() {
                                             <h3 className="text-xs font-medium text-slate-700 truncate mb-1"
                                                 title={file.name}>{file.name}</h3>
                                             <div className="flex items-center justify-between text-[10px] text-slate-400">
-                                                <span>{formatFileSize(file.size)}</span>
+                                                <span className="flex flex-wrap items-center gap-1">
+                                                    {formatFileSize(file.size)}
+                                                    {file.compression && (
+                                                        <span className="rounded bg-emerald-50 px-1 text-[11px] text-emerald-700"
+                                                              title={`压缩前 ${formatFileSize(file.compression.originalSize)}`}>
+                                                            已压缩
+                                                        </span>
+                                                    )}
+                                                </span>
                                                 <span className="truncate max-w-[80px]">{file.date}</span>
                                             </div>
                                         </div>

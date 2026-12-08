@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from .compression_views import ResourceCompressionView
 
 app_name = 'assets'
 
@@ -16,6 +17,7 @@ urlpatterns = [
     # 资源更新
     path('update/<str:resource_id>', views.ResourceUpdateView.as_view(), name='resource_update'),
     
+    path('compress/<str:resource_id>', ResourceCompressionView.as_view(), name='resource_compress'),
     # 资源删除
     path('delete/<str:resource_id>', views.ResourceDeleteView.as_view(), name='resource_delete'),
     

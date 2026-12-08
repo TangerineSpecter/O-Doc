@@ -35,6 +35,16 @@ export interface QuantSource {
     collId: string;
 }
 
+export interface ResourceCompression {
+    originalSize: number;
+    mode: 'quality92' | 'lossless';
+}
+
+export type ResourceCompressionResult =
+    | {status: 'compressed'; size: number; compression: ResourceCompression}
+    | {status: 'already_compressed'; size: number; compression: ResourceCompression}
+    | {status: 'skipped'; reason: string};
+
 export interface ResourceItem {
     id: string;
     name: string;
@@ -43,6 +53,8 @@ export interface ResourceItem {
     date: string;
     linked: boolean;
     fileExists: boolean;
+    compression?: ResourceCompression | null;
+    canCompress?: boolean;
     sourceArticle: ArticleSource | null;
     sourceImage?: ImageSource | null;
     sourcePrompt?: PromptSource | null;

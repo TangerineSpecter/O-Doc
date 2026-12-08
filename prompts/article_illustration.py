@@ -10,6 +10,7 @@ from django.conf import settings
 from django.core import signing
 from django.db import transaction
 
+from assets.image_compression import COMPRESSION_KEY, compress_image
 from assets.models import Asset
 from system_settings.grsai_images import GrsaiImageError
 from system_settings.newapi_images import NewApiImageClient
@@ -117,11 +118,19 @@ def remember_pending_article_illustration(*, user_id: str, task_id: str, image_u
 
 
 def save_article_illustration(*, image: GeneratedImage, user_id: str, task_id: str = '',
-                             original_name: str = '文章配图', source_type: str = 'content') -> ArticleIllustrationAssetData:
+                             original_name: str = '文章配图', source_type: str = 'content',
+                             compress: bool = False) -> ArticleIllustrationAssetData:
     if task_id:
         existing = get_saved_article_illustration(task_id=task_id, user_id=user_id)
         if existing:
             return existing
+
+    metadata = {'article_illustration_task_id': task_id} if task_id else {}
+    if compress:
+        encoded = compress_image(image.content, preserve_pixels=source_type == 'agent_art')
+        if encoded:
+            image = _validate_image_content(encoded.content)
+            metadata[COMPRESSION_KEY] = encoded.metadata()
 
     media_root = Path(settings.MEDIA_ROOT).resolve()
     image_dir = media_root / 'image'
@@ -152,7 +161,7 @@ def save_article_illustration(*, image: GeneratedImage, user_id: str, task_id: s
                 file_hash=image.file_hash,
                 uploader=user_id,
                 source_type=source_type,
-                metadata={'article_illustration_task_id': task_id} if task_id else {},
+                metadata=metadata,
             )
         return {'id': asset.id, 'image_url': get_resource_view_url(asset.id)}
     except Exception:
@@ -163,12 +172,13 @@ def save_article_illustration(*, image: GeneratedImage, user_id: str, task_id: s
         staged_path.unlink(missing_ok=True)
 
 
-def save_first_grsai_illustration(image_urls: tuple[str, ...], *, user_id: str, task_id: str) -> ArticleIllustrationAssetData:
+def save_first_grsai_illustration(image_urls: tuple[str, ...], *, user_id: str, task_id: str,
+                                  compress: bool = False) -> ArticleIllustrationAssetData:
     existing = get_saved_article_illustration(task_id=task_id, user_id=user_id)
     if existing:
         return existing
     images = _download_generated_images(image_urls[:1])
-    return save_article_illustration(image=images[0], user_id=user_id, task_id=task_id)
+    return save_article_illustration(image=images[0], user_id=user_id, task_id=task_id, compress=compress)
 
 
 def save_first_newapi_illustration(
@@ -177,6 +187,7 @@ def save_first_newapi_illustration(
     *,
     user_id: str,
     task_id: str = '',
+    compress: bool = False,
 ) -> ArticleIllustrationAssetData:
     if task_id:
         existing = get_saved_article_illustration(task_id=task_id, user_id=user_id)
@@ -184,4 +195,4 @@ def save_first_newapi_illustration(
             return existing
     content = image_data if isinstance(image_data, bytes) else client.fetch_image(image_data)
     image = _validate_image_content(content)
-    return save_article_illustration(image=image, user_id=user_id, task_id=task_id)
+    return save_article_illustration(image=image, user_id=user_id, task_id=task_id, compress=compress)

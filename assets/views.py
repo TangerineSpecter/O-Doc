@@ -8,6 +8,8 @@ from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Q, Sum
 from django.http import FileResponse, HttpResponse
+from django.utils.cache import get_conditional_response
+from django.utils.http import quote_etag
 from rest_framework.views import APIView
 
 from article.models import Article
@@ -35,6 +37,15 @@ from utils.resource_assets import (
 from utils.response_utils import success_result, error_result, valid_result
 from .models import Asset
 from .serializers import AssetSerializer
+from .image_compression import (
+    COMPRESSION_KEY,
+    MAX_IMAGE_BYTES,
+    SUPPORTED_IMAGE_EXTENSIONS,
+    compress_image,
+    compression_status,
+    webp_filename,
+)
+from .resource_compression import can_compress_asset
 
 
 logger = logging.getLogger(__name__)
@@ -239,7 +250,11 @@ class ResourceListView(APIView):
                     'sourceBook': source_book,
                     'sourceQuant': source_quant,
                     'sourceDiary': source_diary,
-                    'sourceType': asset['source_type']
+                    'sourceType': asset['source_type'],
+                    'compression': compression_status(asset['metadata']),
+                    'canCompress': request.user.is_authenticated and can_compress_asset(
+                        asset['file_type'], asset['file_extension'], asset['metadata'],
+                    ),
                 }
                 resources.append(resource_data)
 
@@ -436,10 +451,17 @@ class ResourceDownloadView(APIView):
 
             # 检查文件是否存在并读取文件
             abs_file_path = os.path.join(settings.MEDIA_ROOT, asset.file_path)
-            if not os.path.exists(abs_file_path):
-                return error_result(ErrorCode.RESOURCE_NOT_FOUND, status=404)
-
-            file_handle = open(abs_file_path, 'rb')
+            try:
+                file_handle = open(abs_file_path, 'rb')
+            except FileNotFoundError:
+                # A concurrent compression may have switched the path after this read.
+                asset = Asset.objects.filter(id=resource_id, is_valid=True).first()
+                if not asset or not can_read_asset(request, asset):
+                    return error_result(ErrorCode.RESOURCE_NOT_FOUND, status=404)
+                try:
+                    file_handle = open(os.path.join(settings.MEDIA_ROOT, asset.file_path), 'rb')
+                except FileNotFoundError:
+                    return error_result(ErrorCode.RESOURCE_NOT_FOUND, status=404)
             response = FileResponse(
                 file_handle,
                 content_type=asset.mime_type or 'application/octet-stream',
@@ -447,9 +469,11 @@ class ResourceDownloadView(APIView):
                 filename=asset.original_name,
             )
             # 根据文件类型设置不同的Content-Disposition
+            mutable_image = asset.file_type == 'image' and (
+                asset.file_extension in SUPPORTED_IMAGE_EXTENSIONS or compression_status(asset.metadata) is not None
+            )
             if asset.file_type == 'image':
-                # IDs are immutable; allow a short private cache.
-                response['Cache-Control'] = 'private, max-age=3600'
+                response['Cache-Control'] = 'private, no-cache' if mutable_image else 'private, max-age=3600'
             if asset.file_size:
                 response['Content-Length'] = asset.file_size
             response['X-Content-Type-Options'] = 'nosniff'
@@ -457,6 +481,13 @@ class ResourceDownloadView(APIView):
                     or asset.article_references.filter(role__in=['source', 'preview']).exists()):
                 response['Content-Security-Policy'] = "default-src 'none'; sandbox;"
                 response['Cache-Control'] = 'no-store'
+            elif mutable_image and asset.file_hash:
+                etag = quote_etag(asset.file_hash)
+                response['ETag'] = etag
+                conditional = get_conditional_response(request, etag=etag, response=response)
+                if conditional is not response:
+                    file_handle.close()
+                    return conditional
 
             return response
 
@@ -538,9 +569,18 @@ class ResourceUploadView(APIView):
             import uuid
             import hashlib
 
-            # 计算文件哈希
+            source_type = request.data.get('source_type', 'other')
+            file_extension = os.path.splitext(uploaded_file.name)[1].lower()
+            encoded = None
+            agent_upload = source_type == 'agent_art' or (
+                source_type in {'content', 'image'} and request.data.get('agent_image') == 'true'
+            )
+            if agent_upload and file_extension in SUPPORTED_IMAGE_EXTENSIONS and uploaded_file.size <= MAX_IMAGE_BYTES:
+                uploaded_file.seek(0)
+                encoded = compress_image(uploaded_file.read(), preserve_pixels=source_type == 'agent_art')
+                uploaded_file.seek(0)
             file_hash = hashlib.md5()
-            for chunk in uploaded_file.chunks():
+            for chunk in (encoded.content,) if encoded else uploaded_file.chunks():
                 file_hash.update(chunk)
             file_hash_hex = file_hash.hexdigest()
 
@@ -583,8 +623,11 @@ class ResourceUploadView(APIView):
                     # 继续执行上传逻辑，不使用重复文件
 
             # 确定文件类型
-            file_extension = os.path.splitext(uploaded_file.name)[1].lower()
-            mime_type = mimetypes.guess_type(uploaded_file.name)[0] or 'application/octet-stream'
+            file_extension = '.webp' if encoded else file_extension
+            original_name = uploaded_file.name
+            if encoded:
+                original_name = webp_filename(original_name)
+            mime_type = mimetypes.guess_type(original_name)[0] or 'application/octet-stream'
 
             # 根据扩展名确定文件类型
             if file_extension in ['.pdf', '.doc', '.docx', '.txt', '.md', '.xls', '.xlsx', '.csv', '.ppt', '.pptx']:
@@ -615,11 +658,9 @@ class ResourceUploadView(APIView):
 
             # 保存文件
             with open(abs_file_path, 'wb+') as destination:
-                for chunk in uploaded_file.chunks():
+                for chunk in (encoded.content,) if encoded else uploaded_file.chunks():
                     destination.write(chunk)
 
-            # 获取请求参数
-            source_type = request.data.get('source_type', 'other')
             # 验证source_type是否合法
             valid_source_types = [choice[0] for choice in Asset.SOURCE_TYPE_CHOICES]
             if source_type not in valid_source_types:
@@ -628,10 +669,11 @@ class ResourceUploadView(APIView):
             # 创建资源数据
             asset_data = {
                 'id': file_id,
-                'name': uploaded_file.name,
-                'original_name': uploaded_file.name,
+                'name': original_name,
+                'original_name': original_name,
                 'file_type': file_type,
-                'file_size': uploaded_file.size,
+                'file_size': len(encoded.content) if encoded else uploaded_file.size,
+                'metadata': {COMPRESSION_KEY: encoded.metadata()} if encoded else {},
                 'file_path': rel_file_path,  # 存储相对路径
                 'file_extension': file_extension,
                 'mime_type': mime_type,

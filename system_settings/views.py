@@ -35,7 +35,7 @@ from system_settings.sync_scheduler import (
     should_pull_remote_before_push,
     update_runtime_state,
 )
-from system_settings.sync_execution import release_execution
+from system_settings.sync_execution import acquire_execution, release_execution
 from utils.error_codes import ErrorCode
 from utils.response_utils import success_result, error_result, valid_result
 from utils.remote_storage import (
@@ -594,10 +594,12 @@ class SystemConfigViewSet(viewsets.ViewSet):
             return error_result(ErrorCode.WEBDEV_ERROR, data='已有同步任务正在运行，请稍后再导出')
 
         runner_id = generate_runner_id('local-export')
-        zip_file = tempfile.NamedTemporaryFile(prefix='odoc-backup-', suffix='.zip', delete=False)
-        zip_path = zip_file.name
-        zip_file.close()
+        if not acquire_execution(runner_id):
+            return valid_result(msg='已有同步或资源处理正在运行，请稍后再导出', status=409)
+        zip_path = ''
         try:
+            with tempfile.NamedTemporaryFile(prefix='odoc-backup-', suffix='.zip', delete=False) as zip_file:
+                zip_path = zip_file.name
             manager = SyncManager()
             manager.write_local_backup_zip(zip_path, source='local-export', runner_id=runner_id)
         except Exception as exc:
@@ -605,6 +607,8 @@ class SystemConfigViewSet(viewsets.ViewSet):
                 os.remove(zip_path)
             logging.getLogger(__name__).exception('导出本地备份失败')
             return error_result(ErrorCode.WEBDEV_DOWNLOAD_FAIL)
+        finally:
+            release_execution(runner_id)
 
         filename = f"o-doc-backup-{timezone.now().strftime('%Y%m%d-%H%M%S')}.zip"
         response = FileResponse(open(zip_path, 'rb'), as_attachment=True, filename=filename)

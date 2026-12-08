@@ -1,6 +1,7 @@
 """本机同步任务存活凭证；文件锁由操作系统在进程退出时释放。"""
 import fcntl
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from django.conf import settings
@@ -53,3 +54,17 @@ def execution_is_alive(runner_id: str) -> bool:
             return handle.read() == runner_id
         # 能取得锁表示原执行者已退出，磁盘上的任务 ID 只是遗留文本。
         return False
+
+
+@contextmanager
+def hold_media_replacement():
+    """Allow parallel resource replacements, excluding snapshot execution."""
+    path = _lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+') as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True

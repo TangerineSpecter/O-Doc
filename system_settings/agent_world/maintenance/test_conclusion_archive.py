@@ -14,6 +14,8 @@ from django.test import TransactionTestCase
 from django.utils import timezone
 
 from anthology.models import Anthology
+from article.models import Article
+from article.post_sources import post_sources
 from system_settings.models import Agent, SyncEntityState, WorldAction
 from system_settings.sync_state import canonical_hash
 from user.models import UserProfile
@@ -50,7 +52,7 @@ from ..models import WorldChange, WorldIncomeConfig, WorldLedger, WorldMonthSett
 from ..social_models import SocialConfig, SocialEvent, SocialInbox, SocialOpportunity, SocialRelation
 from ..social_sync import checkpoint_all as checkpoint_social, reconcile_social
 from ..travel_models import AgentInventoryItem
-from .detail_archive import archive_life_details, archive_market_details
+from .detail_archive import archive_life_details, archive_market_details, archive_world_actions
 from .social_archive import archive_social_history, archive_world_changes
 from .sync_state_prune import delete_with_sync_state
 from .workshop_archive import (
@@ -514,3 +516,117 @@ class ConclusionArchiveTests(TransactionTestCase):
         self.assertFalse(LifeRevision.objects.filter(pk='lr-aged-retained').exists())
         self.assertTrue(LifeRevision.objects.filter(pk='lr-recent-retained').exists())
         reconcile_life()
+
+    def test_aged_reprice_trimming_and_world_action_null_subquery_fix(self):
+        from system_settings.models import WorldAction
+        from ..fishing.models import FishingTrip
+
+        MarketConfig.objects.create(id='concl-owner', slot_count=8, seed='reprice-seed')
+
+        sess_list = MarketSession.objects.create(
+            id='ms-list-keep', owner_id='concl-owner', actor_id=self.agent.pk,
+            status='closed', created_at=self.old_at, expires_at=self.old_at, ended_at=self.old_at,
+        )
+        sess_reprice_old = MarketSession.objects.create(
+            id='ms-reprice-old', owner_id='concl-owner', actor_id=self.agent.pk,
+            status='closed', created_at=self.old_at, expires_at=self.old_at, ended_at=self.old_at,
+        )
+        sess_reprice_new = MarketSession.objects.create(
+            id='ms-reprice-new', owner_id='concl-owner', actor_id=self.agent.pk,
+            status='closed', created_at=self.recent_at, expires_at=self.recent_at, ended_at=self.recent_at,
+        )
+        MarketSession.objects.filter(pk__in=[sess_list.pk, sess_reprice_old.pk]).update(created_at=self.old_at)
+        MarketSession.objects.filter(pk=sess_reprice_new.pk).update(created_at=self.recent_at)
+
+        tx_list = MarketTransaction.objects.create(
+            id='tx-list-keep', owner_id='concl-owner', actor_id=self.agent.pk, actor_name=self.agent.name,
+            session=sess_list, operation={'kind': 'list', 'sku': 'crop.wheat'},
+            result={'listing_id': 'ml-reprice-active', 'quantity': 1}, created_at=self.old_at,
+        )
+        tx_reprice_old = MarketTransaction.objects.create(
+            id='tx-reprice-old', owner_id='concl-owner', actor_id=self.agent.pk, actor_name=self.agent.name,
+            session=sess_reprice_old, operation={'kind': 'reprice', 'listing_id': 'ml-reprice-active', 'unit_price': '9'},
+            result={'listing_id': 'ml-reprice-active'}, created_at=self.old_at,
+        )
+        tx_reprice_new = MarketTransaction.objects.create(
+            id='tx-reprice-new', owner_id='concl-owner', actor_id=self.agent.pk, actor_name=self.agent.name,
+            session=sess_reprice_new, operation={'kind': 'reprice', 'listing_id': 'ml-reprice-active', 'unit_price': '8'},
+            result={'listing_id': 'ml-reprice-active'}, created_at=self.recent_at,
+        )
+        MarketTransaction.objects.filter(pk__in=[tx_list.pk, tx_reprice_old.pk]).update(created_at=self.old_at)
+        MarketTransaction.objects.filter(pk=tx_reprice_new.pk).update(created_at=self.recent_at)
+
+        listing = MarketListing.objects.create(
+            id='ml-reprice-active', owner_id='concl-owner', seller_id=self.agent.pk, seller_name=self.agent.name,
+            item={'quantity': 1, 'name': '小麦', 'source': {'sku': 'crop.wheat'}},
+            initial_quantity=1, remaining_quantity=1, unit_price=Decimal('8'), status='active',
+            operation_keys=[tx_list.pk, tx_reprice_old.pk, tx_reprice_new.pk],
+        )
+        ordinary = MarketTransaction.objects.create(
+            id='tx-ordinary-old', owner_id='concl-owner', actor_id=self.agent.pk,
+            actor_name=self.agent.name, session=sess_list, operation={'kind': 'buy_shop'}, result={},
+        )
+        MarketTransaction.objects.filter(pk=ordinary.pk).update(created_at=self.old_at)
+        refresh_market_checkpoints()
+
+        args = {'owner': 'concl-owner', 'retention_days': 3, 'max_rows': 1, 'now': self.now}
+        self.assertEqual(archive_market_details(**args, dry_run=True)['transactions_deleted'], 1)
+        mres = archive_market_details(**args)
+        self.assertEqual(mres['transactions_deleted'], 1)
+        self.assertEqual(mres['sessions_deleted'], 1)
+        self.assertFalse(MarketTransaction.objects.filter(pk=tx_reprice_old.pk).exists())
+        self.assertFalse(MarketSession.objects.filter(pk=sess_reprice_old.pk).exists())
+        self.assertTrue(MarketTransaction.objects.filter(pk=tx_list.pk).exists())
+        self.assertTrue(MarketTransaction.objects.filter(pk=tx_reprice_new.pk).exists())
+        self.assertTrue(MarketTransaction.objects.filter(pk=ordinary.pk).exists())
+        listing.refresh_from_db()
+        self.assertEqual(listing.operation_keys, [tx_list.pk, tx_reprice_new.pk])
+        reconcile_market()
+
+        # Non-empty FishingTrip & MarketSession must NOT block pruning non-fishing or retired-session WorldActions.
+        FishingTrip.objects.create(
+            id='ft-live-check', life_item_id='li-ft-live', owner_id='concl-owner',
+            actor_id=self.agent.pk, actor_name=self.agent.name, status='completed',
+        )
+        wa_plain = WorldAction.objects.create(
+            id='wa-plain-old', actor_id=self.agent.pk, status='success', effects_done=True,
+            snapshot={'owner_id': 'concl-owner'}, result={},
+        )
+        wa_retired_sess = WorldAction.objects.create(
+            id='wa-retired-ms', actor_id=self.agent.pk, status='success', effects_done=True,
+            snapshot={'owner_id': 'concl-owner', 'market_energy': True}, result={'session_id': sess_reprice_old.pk},
+        )
+        wa_live_sess = WorldAction.objects.create(
+            id='wa-live-ms', actor_id=self.agent.pk, status='success', effects_done=True,
+            snapshot={'owner_id': 'concl-owner', 'market_energy': True}, result={'session_id': sess_list.pk},
+        )
+        wa_live_fish = WorldAction.objects.create(
+            id='wa-live-ft', actor_id=self.agent.pk, status='success', effects_done=True,
+            snapshot={'owner_id': 'concl-owner'}, result={'fishing_trip_id': 'ft-live-check'},
+        )
+        WorldAction.objects.filter(pk__in=[wa_plain.pk, wa_retired_sess.pk, wa_live_sess.pk, wa_live_fish.pk]).update(
+            created_at=self.old_at,
+        )
+
+        wres = archive_world_actions(owner='concl-owner', retention_days=2, now=self.now)
+        self.assertEqual(wres['world_actions_deleted'], 2)
+        self.assertFalse(WorldAction.objects.filter(pk=wa_plain.pk).exists())
+        self.assertFalse(WorldAction.objects.filter(pk=wa_retired_sess.pk).exists())
+        self.assertTrue(WorldAction.objects.filter(pk=wa_live_sess.pk).exists())
+        self.assertTrue(WorldAction.objects.filter(pk=wa_live_fish.pk).exists())
+
+    def test_archival_preserves_source_titles_for_published_post_without_image(self):
+        article = Article.objects.create(
+            title='无配图的报道', content='正文', author='concl-owner', agent_post_creator_id=self.agent.pk,
+        )
+        url = 'https://example.com/report'
+        action = WorldAction.objects.create(
+            id='wa-sourced-post', actor_id=self.agent.pk, status='success', effects_done=True,
+            snapshot={'config': {'owner_id': article.author}, 'draft': {'source_urls': [url]},
+                      'materials': [{'url': url, 'title': '报道来源'}]},
+            result={'post_id': article.pk},
+        )
+        WorldAction.objects.filter(pk=action.pk).update(created_at=self.old_at)
+
+        self.assertEqual(archive_world_actions(retention_days=2, now=self.now)['world_actions_deleted'], 0)
+        self.assertEqual(post_sources(article), [{'url': url, 'title': '报道来源'}])

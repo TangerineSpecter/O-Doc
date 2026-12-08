@@ -50,7 +50,7 @@ export const useAgentAvatarUpload = (onUploaded: (avatarUrl: string) => void, la
         const version = ++uploadVersion.current;
         const localPreviewUrl = URL.createObjectURL(file);
         try {
-            const response = await uploadResource(file, 'image');
+            const response = await uploadResource(file, 'image', {agentImage: true});
             if (!mounted.current || version !== uploadVersion.current) {
                 URL.revokeObjectURL(localPreviewUrl);
                 return;

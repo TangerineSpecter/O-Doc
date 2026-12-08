@@ -291,12 +291,12 @@ def _start_newapi(job, model, prompt, now) -> None:
     job.provider_type = model.provider.type
     job.provider_task_id = job.id
     if not isinstance(image_data, str):
-        asset = save_first_newapi_illustration(image_data, client, user_id=job.user_id, task_id=job.id)
+        asset = save_first_newapi_illustration(image_data, client, user_id=job.user_id, task_id=job.id, compress=True)
         _succeed(job, asset)
         return
     image_url = urljoin(f'{client.base_url}/', image_data)
     try:
-        asset = save_first_newapi_illustration(image_data, client, user_id=job.user_id, task_id=job.id)
+        asset = save_first_newapi_illustration(image_data, client, user_id=job.user_id, task_id=job.id, compress=True)
     except GrsaiImageError as exc:
         _mark_download_pending(job, image_url, str(exc), now)
         return
@@ -347,7 +347,7 @@ def _complete_from_urls(job, image_urls, now) -> None:
         _fail(job, '生图服务返回的图片地址无效')
         return
     try:
-        asset = save_first_grsai_illustration((image_url,), user_id=job.user_id, task_id=job.id)
+        asset = save_first_grsai_illustration((image_url,), user_id=job.user_id, task_id=job.id, compress=True)
     except GrsaiImageError as exc:
         _mark_download_pending(job, image_url, str(exc), now)
         return
@@ -379,9 +379,9 @@ def _download_stored_url(job: AgentPostIllustration) -> dict:
         if model is None:
             raise GrsaiImageError('生图模型已删除，无法下载配图')
         return save_first_newapi_illustration(
-            job.image_url, compatible_image_client(model), user_id=job.user_id, task_id=job.id,
+            job.image_url, compatible_image_client(model), user_id=job.user_id, task_id=job.id, compress=True,
         )
-    return save_first_grsai_illustration((job.image_url,), user_id=job.user_id, task_id=job.id)
+    return save_first_grsai_illustration((job.image_url,), user_id=job.user_id, task_id=job.id, compress=True)
 
 
 def _mark_download_pending(job, image_url: str, message: str, now) -> None:

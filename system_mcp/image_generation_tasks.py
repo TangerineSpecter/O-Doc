@@ -136,7 +136,7 @@ def _download(task: ImageGenerationTask, client, content: bytes | str | None = N
                 raise GrsaiImageError(str(exc), status_code=422) from exc
         source_type = 'agent_art' if task.request_data.get('scene') in ('battle_head', 'loadout_portrait') else 'content'
         saved = save_article_illustration(image=image, user_id=task.user_id, task_id=marker,
-                                          original_name='生成图片', source_type=source_type)
+                                          original_name='生成图片', source_type=source_type, compress=True)
     _write(task, status='succeeded', asset_id=saved['id'], error_message='')
 
 

@@ -1,3 +1,4 @@
+import {resolveResourceCompression} from './resourceCompression';
 import {resolveCreatedArticle} from './createdArticles';
 import {resolveVideoNote} from './videoNotes';
 import {resolveVideoASR} from './videoAsr';
@@ -36,6 +37,15 @@ export const localHandlers = [
         if (state === 'error' && (new URL(request.url).pathname === '/api/settings/agent-relations/' || new URL(request.url).pathname.startsWith('/api/message/notifications/') || new URL(request.url).pathname === '/api/settings/config/get_memos_push_config/' || new URL(request.url).pathname.startsWith('/api/settings/providers/') || new URL(request.url).pathname.startsWith('/api/settings/models/') || new URL(request.url).pathname.startsWith('/api/diary/') || new URL(request.url).pathname.startsWith('/api/memo/') || (new URL(request.url).pathname.startsWith('/api/resource/') && new URL(request.url).pathname !== '/api/resource/list') || new URL(request.url).pathname.startsWith('/api/settings/agent-world/') || new URL(request.url).pathname.startsWith('/api/quant/') || new URL(request.url).pathname.startsWith('/api/anthology/') || new URL(request.url).pathname.startsWith('/api/novel/') || new URL(request.url).pathname.startsWith('/api/article/image/') || new URL(request.url).pathname === '/api/settings/locations/' || new URL(request.url).pathname === '/api/article/list')) {
             return HttpResponse.json({code: 503, msg: '本地模拟接口失败，可切回样例状态重试', data: null}, {status: 503});
         }
+        if (url.pathname.startsWith('/api/resource/compress/')) {
+            if (state === 'compression-slow') await delay(1600);
+            if (state === 'compression-error') return HttpResponse.json(
+                {code: 503, msg: '本地模拟压缩失败，可切回样例状态重试', data: null}, {status: 503},
+            );
+        }
+        const compressed = await resolveResourceCompression(request, state === 'empty');
+        if (compressed instanceof Response) return compressed;
+        if (compressed !== undefined) return HttpResponse.json({code: 200, msg: '本地样例', data: compressed});
         const createdArticle = await resolveCreatedArticle(request.clone());
         if (createdArticle instanceof Response) return createdArticle;
         if (createdArticle !== undefined) return HttpResponse.json({code: 200, msg: '本地样例', data: createdArticle});

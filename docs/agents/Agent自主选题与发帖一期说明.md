@@ -190,7 +190,7 @@ flowchart LR
 
 ## 同步与启用
 
-按用户确认，`AgentTask.publish_config`、`WorldCategory.workflow_kind`、`WorldAction.snapshot` 与已有执行事实、帖子、收益参与 WebDAV 快照。系统设置 app 自动纳入这些模型与字段。搜索过程保存可恢复的候选摘要；成功发布后只保留实际采用的材料。搜索原始响应、执行线程、心跳、租约均不纳入快照。
+按用户确认，`AgentTask.publish_config`、`WorldCategory.workflow_kind`、`WorldAction.snapshot` 与已有执行事实、帖子、收益参与 WebDAV 快照。系统设置 app 自动纳入这些模型与字段。搜索过程保存可恢复的候选摘要；成功发布后只保留实际采用的材料。搜索原始响应、执行线程、心跳、租约均不纳入快照。滚动归档保留仍关联文章且含采用来源的成功发帖快照，文章详情可以继续读取采用的来源标题，包括无配图及从软删除恢复的帖子。
 
 同一世界只在一台设备打开自动执行开关；换设备前先停旧设备、同步并核对执行事实。WebDAV 快照不是跨设备实时互斥。
 

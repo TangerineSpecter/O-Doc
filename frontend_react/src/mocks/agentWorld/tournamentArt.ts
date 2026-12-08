@@ -9,7 +9,7 @@ export async function resolveTournamentArtRoute(request: Request): Promise<unkno
     const url = new URL(request.url), path = url.pathname;
     if (path === '/api/resource/upload' && request.method === 'POST') {
         const form = await request.clone().formData();
-        if (form.get('source_type') !== 'agent_art') return undefined;
+        if (form.get('source_type') !== 'agent_art' && form.get('agent_image') !== 'true') return undefined;
         const file = form.get('file');
         if (!(file instanceof File) || !file.type.startsWith('image/')) return Response.json({code: 400, msg: '请选择图片'}, {status: 400});
         const id = `local-art-upload-${++nextId}`; images.set(id, file);
