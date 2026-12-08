@@ -1,6 +1,6 @@
 # 小橘文档 (O-Doc) 🍊
 
-[![版本](https://img.shields.io/badge/version-1.7.10-blue.svg)](https://github.com/TangerineSpecter/O-Doc)
+[![版本](https://img.shields.io/badge/version-1.7.11-blue.svg)](https://github.com/TangerineSpecter/O-Doc)
 [![许可证](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](frontend_react/LICENSE)
 
 O-Doc 是基于 Django、React 和 PostgreSQL 的自部署知识管理与 AI 工作台。它支持文集、Markdown 文章、闪念、白板和日记，也提供知识库问答、Agent、图片文集及专题研究工具。
