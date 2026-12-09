@@ -142,6 +142,7 @@ class ResourceListView(APIView):
             search_query = request.GET.get('search_query')
             linked = request.GET.get('linked')
             missing = request.GET.get('missing')
+            sort = request.GET.get('sort')
             source_type = request.GET.get('source_type')
             page = int(request.GET.get('page', 1))
             page_size = int(request.GET.get('page_size', 20))
@@ -192,6 +193,10 @@ class ResourceListView(APIView):
                     if not os.path.isfile(os.path.join(settings.MEDIA_ROOT, asset.file_path))
                 ]
                 queryset = queryset.filter(id__in=missing_resource_ids)
+
+            if sort in ('size', '-size'):
+                size_order = 'file_size' if sort == 'size' else '-file_size'
+                queryset = queryset.order_by(size_order, '-upload_time', 'id')
 
             # 分页
             paginator = Paginator(queryset, page_size)

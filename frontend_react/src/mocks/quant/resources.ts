@@ -26,6 +26,11 @@ export async function resolveQuantResources(request: Request): Promise<unknown> 
         });
         allRows.unshift(...resourceCompressionItems(mockScenario() === 'empty'), ...diaryMockResources(mockScenario() === 'empty'));
         const rows = allRows.filter(row => (!url.searchParams.get('type') || url.searchParams.get('type') === 'all' || row.type === url.searchParams.get('type')) && (!url.searchParams.get('searchQuery') || row.name.toLowerCase().includes(url.searchParams.get('searchQuery')!.toLowerCase())) && (!url.searchParams.has('linked') || row.linked === (url.searchParams.get('linked') === 'true')) && url.searchParams.get('missing') !== 'true');
+        const sort = url.searchParams.get('sort');
+        if (sort === 'size' || sort === '-size') {
+            const direction = sort === 'size' ? 1 : -1;
+            rows.sort((a, b) => direction * (a.size - b.size) || b.date.localeCompare(a.date) || a.id.localeCompare(b.id));
+        }
         const page = Math.max(1, Number(url.searchParams.get('page')) || 1), pageSize = Math.max(1, Number(url.searchParams.get('pageSize')) || 24);
         const totalSize = rows.reduce((size, row) => size + row.size, 0);
         return {list: rows.slice((page - 1) * pageSize, page * pageSize), total: rows.length, page, pageSize, hasMore: page * pageSize < rows.length, totalSize, formattedTotalSize: {size: totalSize, unit: 'B'}, typeSizes: Object.fromEntries([...new Set(allRows.map(row => row.type))].map(type => [type, {size: allRows.filter(row => row.type === type).reduce((size, row) => size + row.size, 0), unit: 'B'}]))} satisfies ResourceListResponse;

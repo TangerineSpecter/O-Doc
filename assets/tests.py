@@ -94,6 +94,27 @@ class ResourceAvailabilityTests(TestCase):
         self.assertEqual(response.status_code, 200)
         usage.assert_called_once_with({self.asset.id}, owner='admin')
 
+    def test_list_sorts_by_file_size_before_pagination(self):
+        cover = self._create_cover_asset()
+        self.asset.file_size = 1024
+        self.asset.save(update_fields=['file_size'])
+
+        for sort, expected_ids in (
+            ('-size', (self.asset.id, cover.id)),
+            ('size', (cover.id, self.asset.id)),
+            ('unsupported', (cover.id, self.asset.id)),
+        ):
+            for page, expected_id in enumerate(expected_ids, start=1):
+                with self.subTest(sort=sort, page=page):
+                    request = self.factory.get('/api/resource/list', {
+                        'sort': sort, 'page': page, 'page_size': 1,
+                    })
+                    response = ResourceListView.as_view()(request)
+                    self.assertEqual(response.status_code, 200)
+                    data = response.data['data']
+                    self.assertEqual(data['total'], 2)
+                    self.assertEqual([row['id'] for row in data['list']], [expected_id])
+
     def test_owned_asset_does_not_scan_moments(self):
         from types import SimpleNamespace
         from assets.views import can_read_asset

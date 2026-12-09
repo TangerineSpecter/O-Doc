@@ -9,7 +9,7 @@ import {
     Search, Filter, Download, Trash2, FileText,
     Image as ImageIcon, Music, Video, Box, FileCode, File,
     HardDrive, Cloud, CheckCircle2, Link2Off, X, Loader2, AlertTriangle,
-    BookOpen, Maximize2, Sparkles, Bot, Package
+    BookOpen, Maximize2, Sparkles, Bot, Package, ArrowDownUp, ArrowDownWideNarrow, ArrowUpNarrowWide
 } from 'lucide-react';
 import ImageLightboxModal from '../components/common/ImageLightboxModal';
 import {useResourceCompression} from '../hooks/useResourceCompression';
@@ -17,6 +17,7 @@ import ResourceCompressionDialog from '../components/Resources/ResourceCompressi
 import PendingArticleIllustrations from '../components/Resources/PendingArticleIllustrations';
 
 import {getResources, deleteResource, downloadResource, ResourceItem, GetResourcesParams, FormattedSize} from '../api/resources';
+import type {ResourceSort} from '../types/api/resources';
 import {formatFileSize} from '@/utils/format';
 
 interface SelectionBox {
@@ -64,6 +65,7 @@ export default function ResourcesPage() {
     const [debouncedSearchQuery, setDebouncedSearchQuery] = useState(''); // 防抖后的搜索词
     const [showUnlinkedOnly, setShowUnlinkedOnly] = useState(() => new URLSearchParams(window.location.search).get('linked') === 'false');
     const [showMissingOnly, setShowMissingOnly] = useState(() => new URLSearchParams(window.location.search).get('missing') === 'true');
+    const [sort, setSort] = useState<ResourceSort>();
 
     const [visibleData, setVisibleData] = useState<ResourceItem[]>([]);
     const [page, setPage] = useState(1);
@@ -112,7 +114,7 @@ export default function ResourcesPage() {
         setSelectedIds(new Set());
         setVisibleData([]);
         fetchResources(1);
-    }, [activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly]);
+    }, [activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly, sort]);
 
     // 获取资源列表数据
     const fetchResources = async (pageNum: number) => {
@@ -125,6 +127,7 @@ export default function ResourcesPage() {
                 type: activeTab === 'all' ? undefined : activeTab,
                 linked: showUnlinkedOnly ? false : undefined,
                 missing: showMissingOnly || undefined,
+                sort,
                 searchQuery: debouncedSearchQuery || undefined
             };
 
@@ -172,7 +175,7 @@ export default function ResourcesPage() {
         isLoadingRef.current = true;
         setIsLoading(true);
         fetchResources(page + 1);
-    }, [page, hasMore, activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly]);
+    }, [page, hasMore, activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly, sort]);
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
@@ -314,6 +317,7 @@ export default function ResourcesPage() {
                     type: activeTab === 'all' ? undefined : activeTab,
                     linked: showUnlinkedOnly ? false : undefined,
                     missing: showMissingOnly || undefined,
+                    sort,
                     searchQuery: debouncedSearchQuery || undefined
                 });
                 const {list, total, hasMore: backendHasMore} = response;
@@ -782,7 +786,7 @@ export default function ResourcesPage() {
                     </div>
 
                     {/* 底行：快捷筛选 Chips */}
-                    <div className="flex items-center gap-2 overflow-x-auto pb-0.5 scrollbar-hide touch-pan-x [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden text-xs pt-1 border-t border-slate-50">
+                    <div className="flex flex-wrap items-center gap-2 pb-0.5 text-xs pt-1 border-t border-slate-50">
                         <button onClick={() => setShowMissingOnly(!showMissingOnly)}
                                 className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-all whitespace-nowrap ${showMissingOnly ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}>
                             <AlertTriangle className="w-3 h-3"/>
@@ -792,6 +796,14 @@ export default function ResourcesPage() {
                                 className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-all whitespace-nowrap ${showUnlinkedOnly ? 'bg-red-50 text-red-600 border-red-200' : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}>
                             {showUnlinkedOnly ? <Link2Off className="w-3 h-3"/> : <Filter className="w-3 h-3"/>}
                             {showUnlinkedOnly ? '已筛选未关联' : '筛选未关联'}
+                        </button>
+                        <button type="button"
+                                onClick={() => setSort(current => current === undefined ? '-size' : current === '-size' ? 'size' : undefined)}
+                                aria-pressed={sort !== undefined}
+                                title={sort === '-size' ? '切换为从小到大' : sort === 'size' ? '恢复默认排序' : '按大小从大到小排序'}
+                                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-all whitespace-nowrap ${sort ? 'bg-orange-50 text-orange-700 border-orange-200' : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}>
+                            {sort === '-size' ? <ArrowDownWideNarrow className="w-3 h-3"/> : sort === 'size' ? <ArrowUpNarrowWide className="w-3 h-3"/> : <ArrowDownUp className="w-3 h-3"/>}
+                            {sort === '-size' ? '大小：从大到小' : sort === 'size' ? '大小：从小到大' : '按大小排序'}
                         </button>
                         {(showMissingOnly || showUnlinkedOnly || activeTab !== 'all' || searchQuery) && (
                             <button
@@ -844,7 +856,7 @@ export default function ResourcesPage() {
                                             setPreviewFile(file);
                                         }
                                     }}
-                                    className={`resource-card group relative bg-white rounded-xl border transition-all duration-200 cursor-pointer flex flex-col select-none ${isSelected ? 'border-orange-500 ring-1 ring-orange-500 bg-orange-50/5 shadow-md' : 'border-slate-200 hover:border-orange-300 hover:shadow-md'}`}
+                                    className={`resource-card group relative bg-white rounded-xl overflow-hidden border transition-all duration-200 cursor-pointer flex flex-col select-none ${isSelected ? 'border-orange-500 ring-1 ring-orange-500 bg-orange-50/5 shadow-md' : 'border-slate-200 hover:border-orange-300 hover:shadow-md'}`}
                                 >
                                     {/* 多选勾选框：多选模式下常驻可见；普通模式桌面hover可见 */}
                                     <button type="button" aria-label={`选择 ${file.name}`} aria-pressed={isSelected}

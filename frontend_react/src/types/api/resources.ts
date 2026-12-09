@@ -66,11 +66,14 @@ export interface ResourceItem {
     sourceType?: string; // 资源来源类型：attachment(附件)、content(内容)、image(图片文集)、item_icon(物品图标)
 }
 
+export type ResourceSort = 'size' | '-size';
+
 export interface GetResourcesParams {
     type?: string;
     searchQuery?: string;
     linked?: boolean;
     missing?: boolean;
+    sort?: ResourceSort;
     page?: number;
     pageSize?: number;
 }
