@@ -88,12 +88,6 @@ class StatisticsView(APIView):
             )
 
             total_words = agg_data.get('total_words') or 0
-            # 将秒转换为小时
-            total_duration_sec = ReadStat.objects.filter(article__is_valid=True).aggregate(
-                total_duration_sec=Sum('duration')
-            ).get('total_duration_sec') or 0
-            total_duration_hours = round(total_duration_sec / 3600, 1)
-
             total_assets = Asset.objects.filter(is_valid=True).count()
 
             # --- 2. 24小时阅读趋势 (Hourly Data) ---
@@ -108,6 +102,8 @@ class StatisticsView(APIView):
 
             # 格式化为 0-23 的数组
             hourly_data_map = {item['hour']: item for item in hourly_stats}
+            total_duration_sec = sum(item['duration'] or 0 for item in hourly_data_map.values())
+            total_duration_hours = round(total_duration_sec / 3600, 1)
             hourly_data = []
             for i in range(24):
                 item = hourly_data_map.get(i, {'visits': 0, 'duration': 0})

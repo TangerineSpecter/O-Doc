@@ -47,5 +47,17 @@ class PromptApiTests(TestCase):
         self.assertEqual(response.data['data']['rendered_positive'], '标题：春日')
         self.assertTrue(PromptResultImage.objects.filter(asset=asset).exists())
         self.assertEqual(Asset.objects.get(id=asset.id).source_type, 'prompt')
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        with CaptureQueriesContext(connection) as queries:
+            resources = self.client.get('/api/resource/list', {'searchQuery': 'example.png'}).json()['data']['list']
+        self.assertEqual(resources[0]['sourcePrompt'], {'id': template['id'], 'title': '封面模板'})
+        self.assertTrue(resources[0]['linked'])
+        prompt_query = next(query['sql'] for query in queries.captured_queries
+                            if 'FROM "prompt_result_images"' in query['sql'])
+        self.assertNotIn('"prompt_templates"."field_schema"', prompt_query)
+        self.assertNotIn('"prompt_usages"."rendered_positive"', prompt_query)
         self.client.delete(f'/api/prompt/templates/{template["id"]}')
         self.assertFalse(PromptTemplate.objects.get(id=template['id']).is_valid)
+        resources = self.client.get('/api/resource/list', {'searchQuery': 'example.png'}).json()['data']['list']
+        self.assertIsNone(resources[0]['sourcePrompt'])

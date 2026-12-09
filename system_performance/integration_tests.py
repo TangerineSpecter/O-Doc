@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from django.db import connection, transaction
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIRequestFactory, force_authenticate
 from .models import PerformancePolicy, PerformanceBucket, PerformanceSample, PerformanceFlushBatch, DatabaseStatSnapshot, PerformanceInflight
 from .storage import load_policy, persist, save_policy, maintain, checkpoint_inflight, save_database_snapshot
@@ -74,6 +75,37 @@ class PostgreSQLIntegration(unittest.TestCase):
         persist([event], uuid.uuid4().hex)
         self.assertFalse(PerformanceBucket.objects.exists())
         self.assertFalse(PerformanceSample.objects.exists())
+
+    def test_inflight_checkpoint_fetches_existing_rows_once_and_preserves_budget(self):
+        from django.utils import timezone
+        from .capacity import ROW_OVERHEAD, estimate
+
+        old = {'id': 'first', 'generation': 1, 'message': 'old'}
+        PerformanceInflight.objects.create(id='first', updated=timezone.now(), state=old)
+        first = {'id': 'first', 'generation': 1, 'message': 'new' * 100}
+        second = {'id': 'second', 'generation': 1, 'message': 'new'}
+        duplicate = {'id': 'first', 'generation': 1, 'message': 'latest' * 100}
+        ignored = {'id': 'ignored', 'generation': 0}
+        policy = PerformancePolicy.objects.get(pk=1)
+        policy.value['_storage'] = {'used_bytes': ROW_OVERHEAD, 'limited': False}
+        policy.save(update_fields=['value'])
+
+        with CaptureQueriesContext(connection) as queries:
+            checkpoint_inflight([first, second, duplicate, ignored])
+
+        self.assertEqual(PerformanceInflight.objects.get(pk='first').state, duplicate)
+        self.assertEqual(PerformanceInflight.objects.get(pk='second').state, second)
+        self.assertFalse(PerformanceInflight.objects.filter(pk='ignored').exists())
+        expected_growth = (
+            max(0, estimate(PerformanceInflight, {'state': first}) - estimate(PerformanceInflight, {'state': old}))
+            + estimate(PerformanceInflight, {'state': second})
+            + max(0, estimate(PerformanceInflight, {'state': duplicate}) - estimate(PerformanceInflight, {'state': first}))
+        )
+        self.assertEqual(PerformancePolicy.objects.get(pk=1).value['_storage']['used_bytes'], ROW_OVERHEAD + expected_growth)
+        prefetch = [q['sql'] for q in queries.captured_queries
+                    if 'FROM "system_performance_performanceinflight"' in q['sql'] and ' IN (' in q['sql']]
+        self.assertEqual(len(prefetch), 1)
+        self.assertIn('FOR UPDATE', prefetch[0])
 
     def test_legacy_histogram_is_read_but_not_updated_in_place(self):
         from datetime import datetime, timezone

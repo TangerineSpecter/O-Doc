@@ -22,12 +22,18 @@ def checkpoint_inflight(states):
         _timeouts()
         config = PerformancePolicy.objects.select_for_update().get(pk=1)
         budget = Budget(config)
+        # Maintenance can delete stale rows without the policy lock. Keep the
+        # rows used for budget calculations stable until their updates commit.
+        existing_rows = PerformanceInflight.objects.select_for_update().order_by('pk').in_bulk(
+            [state['id'] for state in states if state['generation'] == config.generation],
+        )
         for state in states:
             if state['generation'] == config.generation:
-                existing = PerformanceInflight.objects.filter(pk=state['id']).first()
+                existing = existing_rows.get(state['id'])
                 growth = max(0, estimate(PerformanceInflight, {'state': state}) - (estimate(PerformanceInflight, existing) if existing else 0))
                 if budget.reserve(growth):
-                    PerformanceInflight.objects.update_or_create(pk=state['id'], defaults={'updated': timezone.now(), 'state': state})
+                    saved, _ = PerformanceInflight.objects.update_or_create(pk=state['id'], defaults={'updated': timezone.now(), 'state': state})
+                    existing_rows[state['id']] = saved
         budget.save()
 
 

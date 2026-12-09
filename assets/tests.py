@@ -4,11 +4,14 @@ import tempfile
 from unittest.mock import patch
 
 from django.test import TestCase, override_settings
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIRequestFactory
 
 from anthology.models import Anthology, Book
 from assets.models import Asset
 from assets.views import ResourceDownloadView, ResourceListView
+from article.models import Article, ArticleAsset
 from utils.error_codes import ErrorCode
 
 
@@ -76,12 +79,16 @@ class ResourceAvailabilityTests(TestCase):
             output.write(b'cover-bytes')
 
         request = self.factory.get('/api/resource/list', {'type': 'image'})
-        response = ResourceListView.as_view()(request)
+        with CaptureQueriesContext(connection) as queries:
+            response = ResourceListView.as_view()(request)
 
         resource = response.data['data']['list'][0]
         self.assertTrue(resource['linked'])
         self.assertEqual(resource['sourceBook']['role'], 'cover')
         self.assertEqual(resource['sourceBook']['title'], self.book.title)
+        book_query = next(query['sql'] for query in queries.captured_queries
+                          if 'FROM "books"' in query['sql'] and '"cover_asset_id" IN' in query['sql'])
+        self.assertNotIn('"books"."metadata"', book_query)
 
         download_request = self.factory.get(f'/api/resource/view/{cover_asset.id}')
         download_response = ResourceDownloadView.as_view()(download_request, cover_asset.id)
@@ -93,6 +100,79 @@ class ResourceAvailabilityTests(TestCase):
             response = ResourceListView.as_view()(self.factory.get('/api/resource/list'))
         self.assertEqual(response.status_code, 200)
         usage.assert_called_once_with({self.asset.id}, owner='admin')
+
+    def test_list_loads_linked_articles_with_page_and_preserves_source(self):
+        for number in range(3):
+            article = Article.objects.create(
+                article_id=f'asset_article_{number}', title=f'文章 {number}',
+                coll_id=self.anthology.pk, author='admin', content='正文',
+            )
+            Asset.objects.create(
+                id=f'linked_asset_{number}', name=f'{number}.jpg', original_name=f'{number}.jpg',
+                file_type='image', file_size=10, file_path=f'image/{number}.jpg',
+                file_extension='.jpg', mime_type='image/jpeg', uploader='admin',
+                file_hash=f'linked-hash-{number}', linked_article=article, is_linked=True,
+            )
+
+        with CaptureQueriesContext(connection) as queries:
+            response = ResourceListView.as_view()(self.factory.get('/api/resource/list', {'type': 'image'}))
+
+        self.assertEqual(response.status_code, 200)
+        rows = response.data['data']['list']
+        self.assertEqual(
+            {(row['sourceArticle']['id'], row['sourceArticle']['title'], row['sourceArticle']['collId'])
+             for row in rows},
+            {(f'asset_article_{number}', f'文章 {number}', self.anthology.pk) for number in range(3)},
+        )
+        self.assertEqual(response.data['data']['totalSize'], 30)
+        self.assertEqual(response.data['data']['typeSizes'], {'image': {'size': 30, 'unit': 'B'}})
+        self.assertEqual(response.data['data']['formattedTotalSize'], {'size': 30, 'unit': 'B'})
+        article_fetches = [
+            query['sql'] for query in queries.captured_queries
+            if 'FROM "articles" WHERE "articles"."article_id" =' in query['sql']
+        ]
+        self.assertEqual(article_fetches, [])
+        prefetched_articles = [
+            query['sql'] for query in queries.captured_queries
+            if 'SELECT "articles"."article_id", "articles"."title", "articles"."coll_id" FROM "articles"' in query['sql']
+        ]
+        self.assertEqual(len(prefetched_articles), 1)
+        self.assertNotIn('"articles"."content"', prefetched_articles[0])
+        self.assertFalse(any('"articles"."content"' in query['sql'] for query in queries.captured_queries))
+
+    def test_list_size_totals_respect_filters_and_empty_results(self):
+        self._create_cover_asset()
+        for params, total, types in (
+            ({}, 20, {'document': {'size': 10, 'unit': 'B'}, 'image': {'size': 10, 'unit': 'B'}}),
+            ({'type': 'document'}, 10, {'document': {'size': 10, 'unit': 'B'}}),
+            ({'type': 'audio'}, 0, {}),
+        ):
+            with self.subTest(params=params):
+                result = ResourceListView.as_view()(self.factory.get('/api/resource/list', params)).data['data']
+                self.assertEqual(result['totalSize'], total)
+                self.assertEqual(result['formattedTotalSize'], {'size': total, 'unit': 'B'})
+                self.assertEqual(result['typeSizes'], types)
+
+    def test_article_usage_keeps_content_priority_and_structured_fallback(self):
+        from utils.resource_assets import get_article_resource_usage
+
+        structured = Article.objects.create(
+            article_id='structured', title='结构化引用', coll_id=self.anthology.pk,
+            author='admin', content='无图片',
+        )
+        ArticleAsset.objects.create(article=structured, asset=self.asset, role='material')
+        text = Article.objects.create(
+            article_id='text-source', title='正文引用', coll_id=self.anthology.pk,
+            author='admin', content=f'![图片](/api/resource/view/{self.asset.pk})',
+        )
+        self.assertEqual(get_article_resource_usage()[self.asset.pk], {
+            'id': text.pk, 'title': text.title, 'collId': text.coll_id,
+        })
+        text.is_valid = False
+        text.save(update_fields=['is_valid'])
+        self.assertEqual(get_article_resource_usage([self.asset.pk])[self.asset.pk], {
+            'id': structured.pk, 'title': structured.title, 'collId': structured.coll_id,
+        })
 
     def test_list_sorts_by_file_size_before_pagination(self):
         cover = self._create_cover_asset()

@@ -338,6 +338,7 @@ class MarketTests(TestCase):
         with self.assertRaisesRegex(ValueError,'报价已过期'):
             trade(self.sa,self.a,'stale',{'kind':'buy_shop','batch_id':self.shop.pk,'slot_id':'0','quantity':1},now=future)
         self.a.refresh_from_db();self.assertEqual(self.a.money,10000)
+        self.b.refresh_from_db();self.assertEqual(self.b.money,10000)
 
     def test_feed_unlimited_and_stack(self):
         for key in ('feed-a','feed-b'):
@@ -642,13 +643,74 @@ class MarketTests(TestCase):
         self.assertEqual(WorldAction.objects.filter(snapshot__market_energy=True).count(),before)
 
     def test_reconcile_removes_orphan_money_and_energy(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
         WorldLedger.objects.create(pk='market:orphan',agent_id=self.a.pk,kind='market',amount=500)
         WorldAction.objects.create(pk='orphan-energy',actor_id=self.a.pk,status='success',energy_cost=5,
             consumed_at=self.now,snapshot={'market_energy':True})
-        reconcile_market()
+        with CaptureQueriesContext(connection) as queries:
+            reconcile_market()
         self.assertFalse(WorldLedger.objects.filter(pk='market:orphan').exists())
         self.assertFalse(WorldAction.objects.filter(pk='orphan-energy').exists())
         self.a.refresh_from_db();self.assertEqual(self.a.money,10000)
+        balance_queries = [query['sql'] for query in queries.captured_queries
+                           if 'SUM(' in query['sql'] and 'FROM "system_settings_worldledger"' in query['sql']]
+        self.assertEqual(len(balance_queries), 1)
+
+    def test_transaction_reference_check_is_batched_and_owner_scoped(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from .market_sync import _transaction_reference_status
+
+        MarketTransaction.objects.bulk_create([
+            MarketTransaction(id=f'tx-{index}', owner_id='admin', session=self.sa,
+                              actor_id=self.a.pk, actor_name=self.a.name)
+            for index in range(5)
+        ] + [
+            MarketTransaction(id='foreign', owner_id='other', session=self.sa,
+                              actor_id=self.a.pk, actor_name=self.a.name),
+            MarketTransaction(id='123', owner_id='admin', session=self.sa,
+                              actor_id=self.a.pk, actor_name=self.a.name),
+        ])
+        scenarios = [(['tx-0', 'tx-0'], 'admin'), ([], 'admin'), ([123], 'admin'),
+                     (['foreign'], 'admin'), (['foreign'], 'other'), (['missing'], 'admin'), ([None], 'admin')]
+        MarketListing.objects.bulk_create([
+            MarketListing(id=f'check-{index:03}', owner_id=owner, seller_id=self.a.pk,
+                          seller_name=self.a.name, item={'quantity': 1}, initial_quantity=1,
+                          remaining_quantity=1, unit_price=1, operation_keys=keys)
+            for index, (keys, owner) in enumerate(scenarios)
+        ])
+        rows = MarketListing.objects.filter(pk__startswith='check-').order_by('pk')
+        expected = [(row.pk, any(not MarketTransaction.objects.filter(pk=key, owner_id=row.owner_id).exists()
+                                 for key in row.operation_keys)) for row in rows]
+        rows = MarketListing.objects.filter(pk__startswith='check-').order_by('pk')
+        result = [(row.pk, missing) for row, missing in _transaction_reference_status(
+            rows, 'operation_keys', row_batch_size=3, key_batch_size=2)]
+        self.assertEqual(result, expected)
+
+        MarketListing.objects.filter(pk__startswith='check-').delete()
+        MarketListing.objects.bulk_create([
+            MarketListing(id=f'check-{index:03}', owner_id='admin', seller_id=self.a.pk,
+                          seller_name=self.a.name, item={'quantity': 1}, initial_quantity=1,
+                          remaining_quantity=1, unit_price=1, operation_keys=[f'tx-{index % 5}'])
+            for index in range(120)
+        ])
+        with CaptureQueriesContext(connection) as queries:
+            result = list(_transaction_reference_status(
+                MarketListing.objects.filter(pk__startswith='check-').order_by('pk'), 'operation_keys',
+                row_batch_size=100, key_batch_size=2))
+        self.assertEqual(len(result), 120)
+        self.assertFalse(any(missing for _, missing in result))
+        transaction_queries = [query for query in queries.captured_queries
+                               if 'FROM "system_settings_markettransaction"' in query['sql']]
+        self.assertEqual(len(transaction_queries), 6)
+
+    def test_reconcile_retains_balance_when_agent_has_no_ledger(self):
+        WorldLedger.objects.filter(agent_id=self.b.pk).delete()
+        Agent.objects.filter(pk=self.b.pk).update(money=321)
+        reconcile_market()
+        self.b.refresh_from_db()
+        self.assertEqual(self.b.money, 321)
 
     def test_unknown_arguments_cannot_override_operation(self):
         with self.assertRaisesRegex(ValueError,'未知参数'):

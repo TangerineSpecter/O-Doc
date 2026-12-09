@@ -685,7 +685,7 @@ class AgentActivityViewSet(viewsets.ReadOnlyModelViewSet):
         # Fetch at most two activity records per current resident, rather than
         # materializing historical rows until every resident has been found.
         resident_activities = ordered_activities.filter(agent_id=OuterRef('pk'))
-        agents_queryset = list(Agent.objects.filter(archived_at__isnull=True).annotate(
+        agents_queryset = list(Agent.objects.filter(archived_at__isnull=True).only('id', 'name', 'avatar').annotate(
             latest_activity_id=Subquery(resident_activities.values('pk')[:1]),
             running_activity_id=Subquery(resident_activities.filter(status='running').values('pk')[:1]),
         ))
@@ -693,7 +693,8 @@ class AgentActivityViewSet(viewsets.ReadOnlyModelViewSet):
                         for activity_id in (agent.latest_activity_id, agent.running_activity_id)
                         if activity_id is not None}
         activity_by_id = {activity.pk: activity for activity in
-                          self.get_queryset().filter(pk__in=activity_ids)}
+                          self.get_queryset().select_related(None).only('id', 'title', 'current_action')
+                          .filter(pk__in=activity_ids)}
         latest_by_agent = {agent.pk: activity_by_id.get(agent.latest_activity_id) for agent in agents_queryset}
         running_by_agent = {agent.pk: activity_by_id.get(agent.running_activity_id) for agent in agents_queryset}
         from .agent_world.life_presence import resident_presence

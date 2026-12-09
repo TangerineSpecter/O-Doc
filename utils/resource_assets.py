@@ -79,15 +79,17 @@ def get_article_resource_usage(resource_ids=None):
 
     resource_id_filter = set(resource_ids) if resource_ids is not None else None
 
-    references = ArticleAsset.objects.filter(article__is_valid=True).select_related('article')
+    references = ArticleAsset.objects.filter(article__is_valid=True)
     if resource_id_filter is not None:
         references = references.filter(asset_id__in=resource_id_filter)
     reference_usage = {}
-    for ref in references:
-        reference_usage.setdefault(ref.asset_id, {
-            'id': ref.article_id,
-            'title': ref.article.title,
-            'collId': ref.article.coll_id,
+    for asset_id, article_id, title, coll_id in references.values_list(
+        'asset_id', 'article_id', 'article__title', 'article__coll_id',
+    ):
+        reference_usage.setdefault(asset_id, {
+            'id': article_id,
+            'title': title,
+            'collId': coll_id,
         })
 
     # 全量统计或结构化引用未覆盖（历史数据）时才扫描正文，保持原有优先级：正文优先。
@@ -180,15 +182,15 @@ def get_prompt_resource_usage(resource_ids=None):
     queryset = PromptResultImage.objects.filter(
         usage__is_valid=True,
         usage__template__is_valid=True,
-    ).select_related('usage__template').order_by('-usage__created_at', 'sort', 'created_at')
+    ).order_by('-usage__created_at', 'sort', 'created_at')
     if resource_ids is not None:
         queryset = queryset.filter(asset_id__in=set(resource_ids))
 
     usage = {}
-    for image in queryset:
-        usage.setdefault(image.asset_id, {
-            'id': image.usage.template_id,
-            'title': image.usage.template.title,
+    for asset_id, template_id, title in queryset.values_list('asset_id', 'usage__template_id', 'usage__template__title'):
+        usage.setdefault(asset_id, {
+            'id': template_id,
+            'title': title,
         })
     return usage
 
@@ -426,23 +428,25 @@ def is_asset_used_by_quant(resource_id):
 
 def get_quant_resource_usage(resource_ids=None, *, owner=None):
     from quant.models import Attachment, MT4Attachment
-    refs = Attachment.objects.select_related('entry__anthology')
+    refs = Attachment.objects.all()
     if owner is not None:
         refs = refs.filter(entry__anthology__user_id=owner)
     if resource_ids is not None:
         refs = refs.filter(asset_id__in=resource_ids)
     usage = {}
-    for ref in refs.order_by('created_at', 'pk'):
-        usage.setdefault(ref.asset_id, {'id': ref.entry_id, 'title': ref.entry.title,
-                                       'collId': ref.entry.anthology_id})
-    mt4_refs = MT4Attachment.objects.select_related('expert__anthology')
+    for asset_id, entry_id, title, coll_id in refs.order_by('created_at', 'pk').values_list(
+        'asset_id', 'entry_id', 'entry__title', 'entry__anthology_id',
+    ):
+        usage.setdefault(asset_id, {'id': entry_id, 'title': title, 'collId': coll_id})
+    mt4_refs = MT4Attachment.objects.all()
     if owner is not None:
         mt4_refs = mt4_refs.filter(expert__anthology__user_id=owner)
     if resource_ids is not None:
         mt4_refs = mt4_refs.filter(asset_id__in=resource_ids)
-    for ref in mt4_refs.order_by('created_at', 'pk'):
-        usage.setdefault(ref.asset_id, {'id': ref.expert_id, 'title': ref.expert.name,
-                                       'collId': ref.expert.anthology_id})
+    for asset_id, expert_id, name, coll_id in mt4_refs.order_by('created_at', 'pk').values_list(
+        'asset_id', 'expert_id', 'expert__name', 'expert__anthology_id',
+    ):
+        usage.setdefault(asset_id, {'id': expert_id, 'title': name, 'collId': coll_id})
     return usage
 
 

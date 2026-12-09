@@ -2,6 +2,7 @@ import hashlib
 import re
 
 from django.db import transaction
+from django.db.models import Count, Sum
 
 from .errors import AnalysisError
 from .models import AnalysisRun, BookAnalysis, Chapter, SourceCache
@@ -33,16 +34,27 @@ def suggest_subject(title: str) -> str:
     return candidate if matched and 2 <= len(candidate) <= 40 and candidate not in ('人物', '名人', '一个人', '我的') else ''
 
 
+@transaction.atomic
 def save_chapters(book, source_hash: str, parsed: list[ParsedChapter]) -> list[Chapter]:
-    result = []
-    for i, chapter in enumerate(parsed):
-        identity = stable_id(book.pk, source_hash, chapter.locator, i + 1)
-        row, _ = Chapter.objects.update_or_create(id=identity, defaults={'book': book, 'source_hash': source_hash, 'ordinal': i + 1, 'title': chapter.title, 'char_count': len(chapter.text), 'locator': chapter.locator, 'is_valid': True})
-        SourceCache.objects.update_or_create(chapter=row, defaults={'text': chapter.text})
-        result.append(row)
+    result = [
+        Chapter(id=stable_id(book.pk, source_hash, chapter.locator, i + 1),
+                book=book, source_hash=source_hash, ordinal=i + 1, title=chapter.title,
+                char_count=len(chapter.text), locator=chapter.locator, is_valid=True)
+        for i, chapter in enumerate(parsed)
+    ]
+    Chapter.objects.bulk_create(
+        result, batch_size=500, update_conflicts=True, unique_fields=['id'],
+        update_fields=['book', 'source_hash', 'ordinal', 'title', 'char_count', 'locator', 'is_valid', 'updated_at'],
+    )
+    SourceCache.objects.bulk_create(
+        [SourceCache(chapter_id=row.pk, text=chapter.text) for row, chapter in zip(result, parsed)],
+        batch_size=500, update_conflicts=True, unique_fields=['chapter'], update_fields=['text'],
+    )
+    from system_settings.sync_state import record_bulk_change
+    for start in range(0, len(result), 500):
+        record_bulk_change(Chapter.objects.filter(pk__in=[row.pk for row in result[start:start + 500]]))
     Chapter.objects.filter(book=book, is_valid=True).exclude(id__in=[c.id for c in result]).update(is_valid=False)
     # Bulk invalidation must participate in sync revision tracking.
-    from system_settings.sync_state import record_bulk_change
     record_bulk_change(Chapter.objects.filter(book=book, is_valid=False))
     return result
 
@@ -87,7 +99,8 @@ def inspect_book(book) -> BookAnalysis:
             rebuild_source_cache(book, parsed)
         analysis.source_hash = current_hash(book)
         current_chapters = Chapter.objects.filter(book=book, source_hash=current_hash(book), is_valid=True)
-        analysis.inspection = {**report, 'supported': True, 'custom_boundaries': bool(custom), 'chapter_count': current_chapters.count(), 'char_count': sum(current_chapters.values_list('char_count', flat=True)), 'recommended_mode': recommend_mode(book.title, parsed), 'suggested_subject': suggest_subject(book.title)}
+        chapter_totals = current_chapters.aggregate(count=Count('pk'), chars=Sum('char_count'))
+        analysis.inspection = {**report, 'supported': True, 'custom_boundaries': bool(custom), 'chapter_count': chapter_totals['count'], 'char_count': chapter_totals['chars'] or 0, 'recommended_mode': recommend_mode(book.title, parsed), 'suggested_subject': suggest_subject(book.title)}
         analysis.save()
     return analysis
 

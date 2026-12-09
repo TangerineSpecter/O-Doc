@@ -45,6 +45,29 @@ class MemoVectorSyncTests(APITestCase):
             _sync_memo(str(memo.memo_id))
             embed.assert_not_called()
 
+    def test_embedding_model_load_includes_provider_and_tracks_configuration_changes(self):
+        import hashlib
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from system_settings.models import AIModel, AIProvider, SystemSetting
+        from utils.rag_client import RagClient
+
+        provider = AIProvider.objects.create(name='向量服务', type='OpenAi', base_url='https://example.invalid/v1')
+        model = AIModel.objects.create(name='embedding-test', type='embedding', provider=provider)
+        setting, _ = SystemSetting.objects.update_or_create(
+            key='system_ai_config', defaults={'value': {'default_embedding_model_id': model.pk}},
+        )
+        with CaptureQueriesContext(connection) as queries:
+            selected = RagClient.get_embedding_model()
+            signature = RagClient.embedding_model_signature(selected)
+            self.assertEqual(selected.provider.base_url, provider.base_url)
+        identity = f'{model.pk}\0{model.name}\0{provider.pk}\0{provider.base_url}'
+        self.assertEqual(signature, hashlib.sha256(identity.encode()).hexdigest())
+        self.assertEqual(len(queries), 2)
+        setting.value = {'default_embedding_model_id': ''}
+        setting.save(update_fields=['value'])
+        self.assertIsNone(RagClient.get_embedding_model())
+
     def test_delete_during_embedding_cannot_reinsert_vector(self):
         memo = Memo.objects.create(content='待删除', user_id='admin')
         def embed_then_delete(_texts, **_kwargs):

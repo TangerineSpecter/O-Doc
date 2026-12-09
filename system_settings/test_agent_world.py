@@ -4,7 +4,9 @@ from unittest.mock import patch
 from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
@@ -190,7 +192,7 @@ class AgentWorldActivityTests(TestCase):
         user = User.objects.create_user('summary-user', password='password')
         request = APIRequestFactory().get('/api/settings/agent-activities/today-summary/')
         force_authenticate(request, user=user)
-        with patch('system_settings.agent_world.life_presence.resident_presence', return_value={}):
+        with patch('system_settings.agent_world.life_presence.resident_presence', return_value={}), CaptureQueriesContext(connection) as queries:
             response = AgentActivityViewSet.as_view({'get': 'today_summary'})(request)
         self.assertEqual(response.status_code, 200)
         residents = {item['id']: item for item in response.data['data']['agents']}
@@ -200,6 +202,10 @@ class AgentWorldActivityTests(TestCase):
         self.assertEqual(residents[self.agent.id]['latestTitle'], latest.title)
         self.assertEqual(residents[self.agent.id]['status'], 'running')
         self.assertEqual(residents[self.agent.id]['currentAction'], running.current_action)
+        resident_query = next(query['sql'] for query in queries.captured_queries
+                              if ' AS "latest_activity_id"' in query['sql'])
+        self.assertNotIn('"sys_agent"."role_profile"', resident_query)
+        self.assertNotIn('"sys_agent"."battle_appearance"', resident_query)
 
     @override_settings(USE_TZ=False)
     def test_today_summary_supports_naive_datetimes(self):

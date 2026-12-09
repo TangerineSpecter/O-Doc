@@ -75,7 +75,7 @@ class RagClient:
                 # 如果没配置，可以在这里返回 None 或抛出异常
                 logger.warning('Default embedding model is not configured')
                 return None
-            return AIModel.objects.get(id=model_id)
+            return AIModel.objects.select_related('provider').get(id=model_id)
         except SystemSetting.DoesNotExist:
             logger.warning('AI system configuration is not available while resolving the embedding model')
             return None

@@ -83,8 +83,44 @@ class ReadDurationTests(TestCase):
         self.assertEqual(self.client.post(self.url, {'articleId': 'missing', 'duration': 5}, format='json').status_code, 404)
         self.assertFalse(ReadStat.objects.exists())
 
+    def test_heartbeat_date_range_matches_date_lookup_at_day_boundaries(self):
+        from datetime import datetime, timedelta, timezone as utc
+        from django.test import override_settings
+        from django.test.utils import CaptureQueriesContext
+        from django.utils import timezone
+        from stats.read_duration import record_duration
+
+        for use_tz in (False, True):
+            with self.subTest(use_tz=use_tz), override_settings(USE_TZ=use_tz, TIME_ZONE='Asia/Shanghai'):
+                ReadStat.objects.all().delete()
+                with timezone.override('Asia/Shanghai'):
+                    # With USE_TZ enabled, the original lookup used now().date()
+                    # even when the current timezone has already crossed midnight.
+                    now = datetime(2024, 6, 2, 18, 30, tzinfo=utc.utc) if use_tz else datetime(2024, 6, 2, 12)
+                    midnight = datetime(2024, 6, 2)
+                    if use_tz:
+                        midnight = timezone.make_aware(midnight)
+                    rows = [ReadStat.objects.create(article=self.article, user_identifier='reader', duration=5)
+                            for _ in range(4)]
+                    for row, at in zip(rows, (midnight - timedelta(microseconds=1), midnight,
+                                               midnight + timedelta(days=1, microseconds=-1), midnight + timedelta(days=1))):
+                        ReadStat.objects.filter(pk=row.pk).update(created_at=at)
+                    expected_ids = list(ReadStat.objects.filter(
+                        article=self.article, user_identifier='reader', created_at__date=now.date(),
+                    ).order_by('pk').values_list('pk', flat=True))
+                    with patch('stats.read_duration.timezone.now', return_value=now), CaptureQueriesContext(connection) as queries:
+                        self.assertTrue(record_duration(self.article.pk, 'reader', 7))
+                    self.assertEqual(expected_ids, [rows[1].pk, rows[2].pk])
+                    self.assertEqual(list(ReadStat.objects.order_by('pk').values_list('duration', flat=True)), [5, 12, 5, 5])
+                    lookup = next(query['sql'] for query in queries.captured_queries
+                                  if 'FROM "stats_read_record"' in query['sql'])
+                    self.assertNotIn('::date', lookup)
+                    self.assertIn('"stats_read_record"."created_at" >=', lookup)
+                    self.assertIn('"stats_read_record"."created_at" <', lookup)
+
     def test_dashboard_aggregates_only_valid_articles(self):
         from categories.models import Category
+        from django.test.utils import CaptureQueriesContext
         from django.utils import timezone
         category = Category.objects.create(name='阅读分类')
         self.article.category = category
@@ -92,11 +128,13 @@ class ReadDurationTests(TestCase):
         deleted = Article.objects.create(title='已删除', coll_id='collection', category=category, is_valid=False)
         for article in (self.article, deleted):
             ReadStat.objects.create(article=article, user_identifier='reader', duration=1800)
-        result = self.client.get('/api/stats/dashboard', {'year': -1}).json()['data']
+        with CaptureQueriesContext(connection) as queries:
+            result = self.client.get('/api/stats/dashboard', {'year': -1}).json()['data']
         self.assertEqual(result['kpi']['totalDurationHours'], 0.5)
         self.assertEqual(result['selectedYear'], timezone.now().year)
         self.assertEqual(sum(row['visits'] for row in result['hourlyData']), 1)
         self.assertEqual(result['categoryStats'], [{'name': '阅读分类', 'value': 1}])
+        self.assertFalse(any('AS "total_duration_sec"' in query['sql'] for query in queries.captured_queries))
 
     def test_heatmap_counts_only_active_whiteboards_of_signed_in_reader(self):
         from datetime import datetime
@@ -116,6 +154,18 @@ class ReadDurationTests(TestCase):
         self.assertNotIn('"nodes"', query)
         self.assertNotIn('"insights"', query)
         self.assertEqual((day['date'], day['whiteboards'], day['total']), ('2020-01-07', 2, 2))
+
+    def test_dashboard_duration_matches_hourly_groups_across_days(self):
+        from datetime import datetime
+        for at, duration in ((datetime(2024, 1, 1, 0), 60), (datetime(2024, 1, 2, 0), 120),
+                             (datetime(2024, 1, 3, 23), 3420)):
+            row = ReadStat.objects.create(article=self.article, user_identifier='reader', duration=duration)
+            ReadStat.objects.filter(pk=row.pk).update(created_at=at)
+        data = self.client.get('/api/stats/dashboard').json()['data']
+        self.assertEqual(data['kpi']['totalDurationHours'], 1.0)
+        self.assertEqual(data['hourlyData'][0]['duration'], 3.0)
+        self.assertEqual(data['hourlyData'][23]['duration'], 57.0)
+        self.assertEqual(sum(row['visits'] for row in data['hourlyData']), 3)
 
 
 class ConcurrentHeartbeatTests(TransactionTestCase):

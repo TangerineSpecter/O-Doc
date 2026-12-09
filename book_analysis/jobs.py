@@ -3,7 +3,9 @@ import logging
 from system_logs.context import diagnostic_operation
 import threading
 import uuid
+from contextlib import closing
 from datetime import timedelta
+from itertools import islice
 
 from django.db import close_old_connections, transaction
 from django.db.models import Q
@@ -145,6 +147,7 @@ def check_model_run(run, token: str):
         raise AnalysisError('已停止分析', 499)
 
 
+@transaction.atomic
 def copy_previous_revision(run):
     if ChapterResult.objects.filter(revision=run.revision).exists():
         return
@@ -162,8 +165,15 @@ def copy_previous_revision(run):
         legacy_profile_chapters = set(ProfileChange.objects.filter(node__revision=previous, chapter_id__in=selected, legacy=True).values_list('chapter_id', flat=True))
         legacy_selected = legacy_profile_chapters | (selected - current_profile_chapters - structured_chapters)
         excluded.update(legacy_selected)
-    for result in ChapterResult.objects.filter(revision=previous).exclude(chapter_id__in=excluded):
-        ChapterResult.objects.create(id=stable_id(run.revision.pk, result.chapter_id), revision=run.revision, chapter_id=result.chapter_id, digest=result.digest)
+    chapter_results = (ChapterResult.objects.filter(revision=previous).exclude(chapter_id__in=excluded)
+                       .values_list('chapter_id', 'digest').iterator(chunk_size=500))
+    with closing(chapter_results):
+        while batch := list(islice(chapter_results, 500)):
+            copies = [ChapterResult(id=stable_id(run.revision.pk, chapter_id), revision=run.revision,
+                                    chapter_id=chapter_id, digest=digest)
+                      for chapter_id, digest in batch]
+            ChapterResult.objects.bulk_create(copies, batch_size=500)
+            record_bulk_change(ChapterResult.objects.filter(pk__in=[copy.pk for copy in copies]))
     old_nodes = list(GraphNode.objects.filter(revision=previous))
     if excluded:
         for node in old_nodes:

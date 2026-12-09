@@ -518,6 +518,132 @@ class BookAnalysisTests(APITestCase):
         inspect_book(self.book)
         return list(Chapter.objects.filter(book=self.book, is_valid=True))
 
+    def test_copy_chapter_results_batches_writes_and_rolls_back_on_failure(self):
+        from system_settings.models import SyncEntityState
+
+        self.inspected()
+        analysis = BookAnalysis.objects.get(book=self.book)
+        chapters = [
+            Chapter(id=f'copy-chapter-{index}', book=self.book, source_hash=analysis.source_hash,
+                    ordinal=100 + index, title=f'章节 {index}', char_count=1, locator={})
+            for index in range(502)
+        ]
+        Chapter.objects.bulk_create(chapters, batch_size=500)
+        previous = Revision.objects.create(book=self.book, source_hash=analysis.source_hash,
+                                           mode='knowledge', settings_version=analysis.settings_version)
+        ChapterResult.objects.bulk_create([
+            ChapterResult(id=f'old-result-{index}', revision=previous, chapter=chapter,
+                          digest={'summary': f'摘要 {index}'})
+            for index, chapter in enumerate(chapters)
+        ], batch_size=500)
+        analysis.published_revision = previous.pk
+        analysis.save(update_fields=['published_revision'])
+        revision = Revision.objects.create(book=self.book, source_hash=analysis.source_hash,
+                                           mode='knowledge', settings_version=analysis.settings_version)
+        run = SimpleNamespace(book=self.book, revision=revision, force=True, chapter_ids=[chapters[0].pk])
+        expected = {stable_id(revision.pk, chapter.pk): {'summary': f'摘要 {index}'}
+                    for index, chapter in enumerate(chapters) if index > 0}
+
+        with patch('book_analysis.lineage.copy_analysis', side_effect=RuntimeError('copy failed')):
+            with self.assertRaisesRegex(RuntimeError, 'copy failed'):
+                copy_previous_revision(run)
+        self.assertFalse(ChapterResult.objects.filter(revision=revision).exists())
+        self.assertFalse(SyncEntityState.objects.filter(model_label='book_analysis.chapterresult',
+                                                        object_pk__in=expected).exists())
+
+        with CaptureQueriesContext(connection) as queries:
+            copy_previous_revision(run)
+        self.assertEqual(dict(ChapterResult.objects.filter(revision=revision).values_list('id', 'digest')), expected)
+        states = SyncEntityState.objects.filter(model_label='book_analysis.chapterresult',
+                                                object_pk__in=expected, is_deleted=False)
+        self.assertEqual(states.count(), len(expected))
+        inserts = [query['sql'] for query in queries.captured_queries
+                   if query['sql'].startswith('INSERT INTO "book_analysis_chapterresult"')]
+        self.assertEqual(len(inserts), 2)
+
+    def test_save_chapters_batches_upserts_and_preserves_sync_and_invalidation(self):
+        from book_analysis.inspection import save_chapters
+        from system_settings.models import SyncEntityState
+
+        source_hash = self.book.asset.file_hash
+        parsed = [ParsedChapter(f'章节 {index}', f'正文 {index}', {'format': 'txt', 'offset': index})
+                  for index in range(502)]
+        with CaptureQueriesContext(connection) as queries:
+            created = save_chapters(self.book, source_hash, parsed)
+        self.assertEqual(len(created), len(parsed))
+        self.assertEqual(Chapter.objects.filter(book=self.book, is_valid=True).count(), len(parsed))
+        self.assertEqual(SourceCache.objects.filter(chapter__book=self.book).count(), len(parsed))
+        self.assertEqual(SyncEntityState.objects.filter(
+            model_label='book_analysis.chapter', object_pk__in=[row.pk for row in created], is_deleted=False,
+        ).count(), len(parsed))
+        chapter_inserts = [query['sql'] for query in queries.captured_queries
+                           if query['sql'].startswith('INSERT INTO "book_analysis_chapter"')]
+        cache_inserts = [query['sql'] for query in queries.captured_queries
+                         if query['sql'].startswith('INSERT INTO "book_analysis_sourcecache"')]
+        self.assertEqual((len(chapter_inserts), len(cache_inserts)), (2, 2))
+
+        changed = [ParsedChapter('新标题', '新正文', parsed[0].locator), parsed[1]]
+        with patch.object(SourceCache.objects, 'bulk_create', side_effect=RuntimeError('cache failed')):
+            with self.assertRaisesRegex(RuntimeError, 'cache failed'):
+                save_chapters(self.book, source_hash, changed)
+        created[0].refresh_from_db()
+        self.assertEqual(created[0].title, parsed[0].title)
+        previous_updated_at = created[0].updated_at
+        self.assertEqual(Chapter.objects.filter(book=self.book, is_valid=True).count(), len(parsed))
+
+        updated = save_chapters(self.book, source_hash, changed)
+        self.assertEqual([row.pk for row in updated], [created[0].pk, created[1].pk])
+        updated_chapter = Chapter.objects.get(pk=created[0].pk)
+        self.assertEqual(updated_chapter.title, '新标题')
+        self.assertGreater(updated_chapter.updated_at, previous_updated_at)
+        self.assertEqual(SourceCache.objects.get(pk=created[0].pk).text, '新正文')
+        self.assertEqual(Chapter.objects.filter(book=self.book, is_valid=True).count(), 2)
+        self.assertEqual(Chapter.objects.filter(book=self.book, is_valid=False).count(), 500)
+        self.assertEqual(SyncEntityState.objects.filter(
+            model_label='book_analysis.chapter', object_pk=created[2].pk, is_deleted=False,
+        ).count(), 1)
+
+    def test_lineage_copy_keeps_references_without_loading_node_payloads(self):
+        from .lineage import copy_analysis
+        from .models import EntityFact, Hypothesis, ProfileChange, SourceEvidence
+
+        chapter = self.inspected()[0]
+        analysis = BookAnalysis.objects.get(book=self.book)
+        previous = Revision.objects.create(book=self.book, source_hash=analysis.source_hash,
+                                           mode='knowledge', settings_version=analysis.settings_version)
+        revision = Revision.objects.create(book=self.book, source_hash=analysis.source_hash,
+                                           mode='knowledge', settings_version=analysis.settings_version)
+        old = GraphNode.objects.create(id='lineage-old', revision=previous, canonical_id='person',
+                                       kind='person', name='人物', facts=[{'text': '旧事实'}], ordinal=1)
+        new = GraphNode.objects.create(id='lineage-new', revision=revision, canonical_id='person',
+                                       kind='person', name='人物', facts=[{'text': '现有事实'}], ordinal=1)
+        evidence = SourceEvidence.objects.create(id='lineage-evidence', revision=previous, chapter=chapter,
+                                                 quote='原文', locator={'offset': 1}, ordinal=1)
+        fact = EntityFact.objects.create(id='lineage-fact', node=old, evidence=evidence,
+                                         attribute='name', value='人物')
+        ProfileChange.objects.create(id='lineage-profile', node=old, chapter=chapter,
+                                     patch={'intro': [{'text': '身份', 'basis': [fact.pk]}]}, basis=[fact.pk])
+        Hypothesis.objects.create(id='lineage-hypothesis', revision=previous, key='clue', chapter=chapter,
+                                  source=old, target=old, description='猜测', basis=[fact.pk])
+
+        with CaptureQueriesContext(connection) as queries:
+            copy_analysis(previous, revision, set())
+
+        copied_evidence = SourceEvidence.objects.get(revision=revision)
+        copied_fact = EntityFact.objects.get(node=new)
+        self.assertEqual((copied_evidence.quote, copied_evidence.locator), ('原文', {'offset': 1}))
+        self.assertEqual((copied_fact.value, copied_fact.evidence_id), ('人物', copied_evidence.pk))
+        self.assertEqual(ProfileChange.objects.get(node=new, chapter=chapter).basis, [copied_fact.pk])
+        copied_hypothesis = Hypothesis.objects.get(revision=revision)
+        self.assertEqual((copied_hypothesis.source_id, copied_hypothesis.target_id, copied_hypothesis.basis),
+                         (new.pk, new.pk, [copied_fact.pk]))
+        joined_reads = [query['sql'].split(' FROM ', 1)[0] for query in queries.captured_queries
+                        if query['sql'].startswith('SELECT') and
+                        any(f'FROM "{table}"' in query['sql'] for table in (
+                            'book_analysis_entityfact', 'book_analysis_profilechange', 'book_analysis_hypothesis'))]
+        self.assertTrue(joined_reads)
+        self.assertTrue(all('"facts"' not in select and '"aliases"' not in select for select in joined_reads))
+
     def raw_payload(self, text, event_name='收到匿名信'):
         quote = text.splitlines()[1] if len(text.splitlines()) > 1 else text
         return {'nodes': [{'id': 'e', 'kind': 'event', 'name': event_name, 'quote': quote, 'description': '事件发生', 'time_label': '某天夜里'}, {'id': 'p', 'kind': 'person', 'name': '林雨', 'identity': '林雨', 'quote': quote, 'description': '参与调查'}], 'edges': [{'source': 'p', 'target': 'e', 'kind': 'participates', 'quote': quote, 'label': '参与'}], 'summary': event_name, 'points': [{'text': event_name, 'node_ids': ['e']}], 'qa': [{'question': '谁参与？', 'answer': '林雨', 'node_ids': ['p']}], 'inspiration': []}
@@ -534,10 +660,17 @@ class BookAnalysisTests(APITestCase):
         return run
 
     def test_text_detection_chapters_and_sources(self):
-        chapters = self.inspected()
+        with CaptureQueriesContext(connection) as queries:
+            chapters = self.inspected()
         self.assertEqual(len(chapters), 2)
         self.assertEqual(''.join(SourceCache.objects.get(chapter=c).text for c in chapters), self.text)
-        self.assertEqual(BookAnalysis.objects.get(book=self.book).mode, 'story')
+        analysis = BookAnalysis.objects.get(book=self.book)
+        self.assertEqual(analysis.mode, 'story')
+        self.assertEqual(analysis.inspection['chapter_count'], len(chapters))
+        self.assertEqual(analysis.inspection['char_count'], sum(chapter.char_count for chapter in chapters))
+        totals = [query['sql'] for query in queries.captured_queries
+                  if 'COUNT(' in query['sql'] and 'SUM(' in query['sql'] and 'book_analysis_chapter' in query['sql']]
+        self.assertEqual(len(totals), 1)
         response = self.client.get(self.url + '/chapters')
         self.assertEqual(response.status_code, 200)
         self.assertIn('charCount', response.json()['data']['items'][0])

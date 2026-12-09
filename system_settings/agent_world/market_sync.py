@@ -2,6 +2,7 @@
 import hashlib
 import json
 from contextlib import closing
+from itertools import islice
 from django.core.serializers.json import DjangoJSONEncoder
 from utils.sync_datetime import SyncJSONEncoder
 from django.db.models.signals import post_save, post_delete
@@ -98,6 +99,32 @@ def _validate_inventory_transfers(*, batch_size=500):
             _check_inventory_transfer_batch(batch)
 
 
+def _transaction_reference_status(rows, key_field, *, row_batch_size=100, key_batch_size=500):
+    """Yield each row and its missing-reference status in the input order."""
+    prepare = MarketTransaction._meta.pk.get_prep_value
+    with closing(rows.iterator(chunk_size=row_batch_size)) as source:
+        while batch := list(islice(source, row_batch_size)):
+            references = []
+            expected = set()
+            for row in batch:
+                try:
+                    row_references = {(row.owner_id, prepare(key)) for key in getattr(row, key_field)}
+                except (TypeError, ValueError) as error:
+                    row_references = error
+                else:
+                    expected.update(row_references)
+                references.append(row_references)
+            owners = {owner for owner, _ in expected}
+            keys = iter({key for _, key in expected})
+            found = set()
+            while key_batch := list(islice(keys, key_batch_size)):
+                found.update(MarketTransaction.objects.filter(
+                    pk__in=key_batch, owner_id__in=owners,
+                ).values_list('owner_id', 'pk'))
+            for row, row_references in zip(batch, references):
+                yield row, row_references if isinstance(row_references, Exception) else bool(row_references - found)
+
+
 def reconcile_market() -> None:
     normalize_legacy_dates()
     from utils.sync_manager import SyncError
@@ -112,47 +139,51 @@ def reconcile_market() -> None:
         checkpoint = MarketIntegrity.objects.filter(pk=owner).first()
         if (has_market and not checkpoint) or (checkpoint and checkpoint.hashes != fingerprints(owner)):
             raise SyncError('市场与背包、农场快照不完整或发生冲突，已拒绝恢复；请从停止执行的原设备重新同步')
-    for listing in MarketListing.objects.all():
-        if listing.item.get('quantity') != listing.remaining_quantity:
-            raise SyncError('市场托管数量不一致')
-        if any(not MarketTransaction.objects.filter(pk=k,owner_id=listing.owner_id).exists() for k in listing.operation_keys):
-            raise SyncError('市场挂牌缺失关联交易')
-        source = (listing.item or {}).get('source') or {}
-        if source.get('kind') == 'combat_equipment':
-            from .combat.models import EquipmentInstance, CombatProfile, CombatFact
-            equipment_id = source.get('equipment_id')
-            gear = EquipmentInstance.objects.filter(pk=equipment_id, owner_id=listing.owner_id).first()
-            if not gear or (listing.item or {}).get('equipment_snapshot') != gear.snapshot:
-                raise SyncError('冒险装备挂牌缺少装备实例来源')
-            if listing.status == 'active':
-                seller_profile = CombatProfile.objects.filter(pk=listing.seller_id, owner_id=listing.owner_id).first()
-                if (gear.actor_id != listing.seller_id or gear.sold or gear.bound or gear.locked
-                        or not seller_profile or gear.pk in seller_profile.loadout.values()):
-                    raise SyncError('在售冒险装备已穿戴、转移或不可交易')
-            elif listing.status == 'sold':
-                from .combat.models import CombatIntegrity
-                bought = MarketTransaction.objects.filter(owner_id=listing.owner_id,
-                    operation__kind='buy_listing', operation__listing_id=listing.pk).order_by('-created_at').first()
-                if not bought or bought.result.get('equipment_id') != gear.pk or bought.result.get('seller_id') != listing.seller_id:
-                    raise SyncError('冒险装备挂牌成交缺少归属转移')
-                buyer_archived = CombatIntegrity.objects.filter(pk=bought.actor_id, archive_sequence__gt=0).exists()
-                seller_archived = CombatIntegrity.objects.filter(pk=listing.seller_id, archive_sequence__gt=0).exists()
-                has_in = buyer_archived or CombatFact.objects.filter(owner_id=listing.owner_id,
-                    actor_id=bought.actor_id, kind='gear_trade_in',
-                    payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
-                    payload__listing_id=listing.pk, payload__seller_id=listing.seller_id).exists()
-                has_out = seller_archived or CombatFact.objects.filter(owner_id=listing.owner_id,
-                    actor_id=listing.seller_id, kind='gear_trade_out',
-                    payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
-                    payload__listing_id=listing.pk, payload__buyer_id=bought.actor_id).exists()
-                if not has_in or not has_out:
-                    raise SyncError('冒险装备挂牌成交缺少归属转移')
-            elif listing.status == 'withdrawn':
-                # Validate the historical return; the seller may have traded it again since.
-                if not MarketTransaction.objects.filter(owner_id=listing.owner_id,
-                        actor_id=listing.seller_id, operation__kind='withdraw',
-                        operation__listing_id=listing.pk, result__equipment_id=gear.pk).exists():
-                    raise SyncError('撤回的冒险装备缺少返还交易')
+    listing_checks = _transaction_reference_status(MarketListing.objects.all(), 'operation_keys')
+    with closing(listing_checks):
+        for listing, missing_transaction in listing_checks:
+            if listing.item.get('quantity') != listing.remaining_quantity:
+                raise SyncError('市场托管数量不一致')
+            if isinstance(missing_transaction, Exception):
+                raise missing_transaction
+            if missing_transaction:
+                raise SyncError('市场挂牌缺失关联交易')
+            source = (listing.item or {}).get('source') or {}
+            if source.get('kind') == 'combat_equipment':
+                from .combat.models import EquipmentInstance, CombatProfile, CombatFact
+                equipment_id = source.get('equipment_id')
+                gear = EquipmentInstance.objects.filter(pk=equipment_id, owner_id=listing.owner_id).first()
+                if not gear or (listing.item or {}).get('equipment_snapshot') != gear.snapshot:
+                    raise SyncError('冒险装备挂牌缺少装备实例来源')
+                if listing.status == 'active':
+                    seller_profile = CombatProfile.objects.filter(pk=listing.seller_id, owner_id=listing.owner_id).first()
+                    if (gear.actor_id != listing.seller_id or gear.sold or gear.bound or gear.locked
+                            or not seller_profile or gear.pk in seller_profile.loadout.values()):
+                        raise SyncError('在售冒险装备已穿戴、转移或不可交易')
+                elif listing.status == 'sold':
+                    from .combat.models import CombatIntegrity
+                    bought = MarketTransaction.objects.filter(owner_id=listing.owner_id,
+                        operation__kind='buy_listing', operation__listing_id=listing.pk).order_by('-created_at').first()
+                    if not bought or bought.result.get('equipment_id') != gear.pk or bought.result.get('seller_id') != listing.seller_id:
+                        raise SyncError('冒险装备挂牌成交缺少归属转移')
+                    buyer_archived = CombatIntegrity.objects.filter(pk=bought.actor_id, archive_sequence__gt=0).exists()
+                    seller_archived = CombatIntegrity.objects.filter(pk=listing.seller_id, archive_sequence__gt=0).exists()
+                    has_in = buyer_archived or CombatFact.objects.filter(owner_id=listing.owner_id,
+                        actor_id=bought.actor_id, kind='gear_trade_in',
+                        payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
+                        payload__listing_id=listing.pk, payload__seller_id=listing.seller_id).exists()
+                    has_out = seller_archived or CombatFact.objects.filter(owner_id=listing.owner_id,
+                        actor_id=listing.seller_id, kind='gear_trade_out',
+                        payload__transaction_id=bought.pk, payload__equipment_id=gear.pk,
+                        payload__listing_id=listing.pk, payload__buyer_id=bought.actor_id).exists()
+                    if not has_in or not has_out:
+                        raise SyncError('冒险装备挂牌成交缺少归属转移')
+                elif listing.status == 'withdrawn':
+                    # Validate the historical return; the seller may have traded it again since.
+                    if not MarketTransaction.objects.filter(owner_id=listing.owner_id,
+                            actor_id=listing.seller_id, operation__kind='withdraw',
+                            operation__listing_id=listing.pk, result__equipment_id=gear.pk).exists():
+                        raise SyncError('撤回的冒险装备缺少返还交易')
     for goal in MarketGoal.objects.select_related('plan'):
         if goal.plan.owner_id != goal.owner_id or goal.plan.actor_id != goal.actor_id:
             raise SyncError('市场目标与计划归属不一致')
@@ -179,9 +210,13 @@ def reconcile_market() -> None:
         if not gear or gear.sold:
             # 实例已出售或不存在时，不买标记不再具有业务含义。
             row.delete()
-    for batch in MarketBatch.objects.all():
-        if any(not MarketTransaction.objects.filter(pk=k,owner_id=batch.owner_id).exists() for k in batch.purchase_keys):
-            raise SyncError('商店库存缺失关联成交')
+    batch_checks = _transaction_reference_status(MarketBatch.objects.all(), 'purchase_keys')
+    with closing(batch_checks):
+        for batch, missing_transaction in batch_checks:
+            if isinstance(missing_transaction, Exception):
+                raise missing_transaction
+            if missing_transaction:
+                raise SyncError('商店库存缺失关联成交')
     _validate_inventory_transfers()
     for farm in AgentFarm.objects.all():
         for animal in farm.state.get('animals',[]):
@@ -229,8 +264,12 @@ def reconcile_market() -> None:
         WorldAction.objects.update_or_create(pk=hashlib.sha256(('market-energy:'+session.pk).encode()).hexdigest(), defaults={'actor_id':session.actor_id,
             'task':session.task,'status':'success','consumed_at':session.created_at,'energy_cost':5,'effects_done':True,
             'snapshot':{'market_energy':True},'result':{'session_id':session.pk}})
+    balances = dict(
+        WorldLedger.objects.filter(agent_id__in=Agent.objects.values('pk'))
+        .order_by().values_list('agent_id').annotate(total=Sum('amount'))
+    )
     for agent in Agent.objects.all():
-        balance = WorldLedger.objects.filter(agent_id=agent.pk).aggregate(total=Sum('amount'))['total']
+        balance = balances.get(agent.pk)
         if balance is not None:
             agent.money=balance; agent.save(update_fields=['money'])
 

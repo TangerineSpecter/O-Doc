@@ -6,7 +6,7 @@ import os
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Prefetch, Q, Sum
 from django.http import FileResponse, HttpResponse
 from django.utils.cache import get_conditional_response
 from django.utils.http import quote_etag
@@ -201,15 +201,19 @@ class ResourceListView(APIView):
             # 分页
             paginator = Paginator(queryset, page_size)
             page_obj = paginator.get_page(page)
+            page_obj.object_list = page_obj.object_list.prefetch_related(
+                Prefetch('linked_article', queryset=Article.objects.only('article_id', 'title', 'coll_id')),
+            )
 
             # 序列化数据
             serializer = AssetSerializer(page_obj, many=True)
             page_resource_ids = {asset['id'] for asset in serializer.data}
+            article_lookup_ids = {asset['id'] for asset in serializer.data if not asset['sourceArticle']}
             page_file_paths = {asset.id: asset.file_path for asset in page_obj.object_list}
             page_article_usage = (
                 {resource_id: entry for resource_id, entry in article_usage.items() if resource_id in page_resource_ids}
                 if article_usage is not None
-                else get_article_resource_usage(page_resource_ids)
+                else get_article_resource_usage(article_lookup_ids)
             )
             if quant_usage is None:
                 quant_usage = get_quant_resource_usage(page_resource_ids, owner=current_user_id)
@@ -218,19 +222,20 @@ class ResourceListView(APIView):
             page_prompt_usage = get_prompt_resource_usage(page_resource_ids)
             page_agent_usage = get_agent_resource_usage(page_resource_ids)
             page_book_usage = {}
-            for book in Book.objects.filter(
+            books = Book.objects.filter(
                 Q(asset_id__in=page_resource_ids) | Q(cover_asset_id__in=page_resource_ids),
                 is_valid=True,
-            ):
+            ).values_list('asset_id', 'cover_asset_id', 'book_id', 'title', 'anthology_id')
+            for asset_id, cover_asset_id, book_id, title, anthology_id in books:
                 source_book = {
-                    'id': book.book_id,
-                    'title': book.title,
-                    'collId': book.anthology_id,
+                    'id': book_id,
+                    'title': title,
+                    'collId': anthology_id,
                 }
-                if book.asset_id in page_resource_ids:
-                    page_book_usage[book.asset_id] = {**source_book, 'role': 'file'}
-                if book.cover_asset_id in page_resource_ids:
-                    page_book_usage[book.cover_asset_id] = {**source_book, 'role': 'cover'}
+                if asset_id in page_resource_ids:
+                    page_book_usage[asset_id] = {**source_book, 'role': 'file'}
+                if cover_asset_id in page_resource_ids:
+                    page_book_usage[cover_asset_id] = {**source_book, 'role': 'cover'}
             resources = []
             for asset in serializer.data:
                 source_article = asset['sourceArticle'] or page_article_usage.get(asset['id'])
@@ -263,9 +268,6 @@ class ResourceListView(APIView):
                 }
                 resources.append(resource_data)
 
-            # 计算总文件大小
-            total_size = queryset.aggregate(total=Sum('file_size'))['total'] or 0
-
             # 格式化总文件大小
             def format_size(size):
                 """格式化文件大小"""
@@ -275,10 +277,10 @@ class ResourceListView(APIView):
                     size /= 1024.0
                 return {'size': round(size, 1), 'unit': 'PB'}
 
-            formatted_total_size = format_size(total_size)
-
             # 按类型计算空间大小
-            type_sizes = queryset.values('file_type').annotate(size=Sum('file_size'))
+            type_sizes = list(queryset.values('file_type').annotate(size=Sum('file_size')))
+            total_size = sum(item['size'] or 0 for item in type_sizes)
+            formatted_total_size = format_size(total_size)
             formatted_type_sizes = {item['file_type']: format_size(item['size']) for item in type_sizes}
 
             return success_result({
