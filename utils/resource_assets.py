@@ -51,20 +51,22 @@ def extract_resource_ids_from_content(content):
     }
 
 
-def is_asset_used_by_article(resource_id, exclude_article_id=None):
+def is_asset_used_by_article(resource_id, exclude_article_id=None, *, include_deleted=False):
     from article.models import Article, ArticleAsset
     from django.db.models import Q
 
-    references = ArticleAsset.objects.filter(asset_id=resource_id, article__is_valid=True)
+    references = ArticleAsset.objects.filter(asset_id=resource_id)
+    articles = Article.objects.all()
+    if not include_deleted:
+        references = references.filter(article__is_valid=True)
+        articles = articles.filter(is_valid=True)
     if exclude_article_id:
         references = references.exclude(article_id=exclude_article_id)
     if references.exists():
         return True
 
-    queryset = Article.objects.filter(
-        is_valid=True,
-    ).filter(Q(content__contains=get_resource_view_url(resource_id))
-             | Q(content__contains=f'{RESOURCE_DOWNLOAD_PREFIX}{resource_id}'))
+    queryset = articles.filter(Q(content__contains=get_resource_view_url(resource_id))
+                               | Q(content__contains=f'{RESOURCE_DOWNLOAD_PREFIX}{resource_id}'))
     if exclude_article_id:
         queryset = queryset.exclude(article_id=exclude_article_id)
 

@@ -2,6 +2,7 @@ import {resolveMemoImport} from './memoImport';
 import {resolveMemoInsightRoute} from './memoInsights';
 import {createRequestKey} from '../utils/requestKey';
 import type {CreateMemoParams, MemoItem} from '../types/api/memo';
+import type {RecycleMemoItem} from '../types/api/recycle';
 import type {SproutOptions, SproutRecord} from '../types/api/sprout';
 
 const now = new Date().toISOString();
@@ -79,6 +80,7 @@ export async function resolveMemoRoute(request: Request, empty: boolean) {
         return resolveMemoImport(request, route === 'import/preview', empty, items);
     }
     if (request.method === 'GET') {
+        if (route === 'trash') return [] satisfies RecycleMemoItem[];
         if (route === 'sprouts') return [] satisfies SproutRecord[];
         if (route === 'sprouts/options') return {models: [], tools: []} satisfies SproutOptions;
     }

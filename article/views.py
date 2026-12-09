@@ -573,6 +573,9 @@ class ArticleTrashPurgeView(APIView):
             coll_id = article.coll_id
             # Mark the article and cascaded records as permanent sync tombstones.
             with permanent_deletion():
+                if article.creation_source == 'video_note':
+                    from article.video_notes.resources import purge_video_note_images
+                    purge_video_note_images(article)
                 article.delete()
             refresh_anthology_stats(coll_id)
         return success_result()

@@ -26,6 +26,7 @@ from article.video_notes.transcript import platform_segments
 from article.video_notes.writing import render, write_note
 from assets.models import Asset
 from utils.sync_manager import SyncManager
+from system_settings.models import SyncEntityState
 from system_settings.tests import MemoryStorageClient
 
 
@@ -186,6 +187,68 @@ class VideoJobTests(APITestCase):
         self.assertFalse(directory.exists())
         self.assertTrue(original.is_file())
         self.assertTrue(VideoNoteJob.objects.filter(pk=job.pk).exists())
+
+    def publish_note_for_trash(self):
+        job = self.create()
+        job.state = 'running'
+        job.save()
+        frame = self.root / 'frame.jpg'
+        frame.write_bytes(b'finished screenshot')
+        publish(job, ('教程', URL, '摘要', [{'heading': '主题', 'body': '正文', 'segment': 0}],
+                      [[0, 5, '语音']], {0: frame}, ''))
+        job.refresh_from_db()
+        note = Article.objects.get(pk=job.article_id)
+        asset = Asset.objects.get(linked_article=note)
+        photo = self.root / 'media' / asset.file_path
+        self.assertTrue(photo.resolve().is_relative_to((self.root / 'media').resolve()))
+        return note, asset, photo, frame
+
+    def test_video_image_survives_restore_and_is_removed_only_after_purge_commit(self):
+        note, asset, photo, frame = self.publish_note_for_trash()
+        delete_url = f'/api/article/delete/{note.pk}'
+        trash_url = f'/api/article/trash/{note.pk}'
+
+        with patch('article.views.RagClient.delete_article'):
+            self.assertEqual(self.client.delete(delete_url).status_code, 200)
+            self.assertTrue(photo.is_file())
+            self.assertEqual(self.client.post(f'{trash_url}/restore').status_code, 200)
+            self.assertEqual(self.client.get(f'/api/resource/view/{asset.pk}').status_code, 200)
+            self.assertEqual(self.client.delete(delete_url).status_code, 200)
+
+        with patch('article.views.refresh_anthology_stats', side_effect=RuntimeError('rollback')):
+            with self.captureOnCommitCallbacks(execute=True), self.assertRaises(RuntimeError):
+                self.client.delete(trash_url)
+        self.assertTrue(photo.is_file())
+        asset.refresh_from_db()
+        self.assertEqual(asset.linked_article_id, note.pk)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.client.delete(trash_url).status_code, 200)
+            self.assertTrue(photo.is_file())
+        self.assertFalse(photo.exists())
+        self.assertEqual(frame.read_bytes(), b'finished screenshot')
+        self.assertFalse(Asset.objects.filter(pk=asset.pk).exists())
+        self.assertFalse(Article.objects.filter(pk=note.pk).exists())
+        self.assertEqual(self.client.delete(trash_url).status_code, 404)
+        for model, pk in [('article.article', note.pk), ('assets.asset', asset.pk)]:
+            state = SyncEntityState.objects.get(model_label=model, object_pk=pk)
+            self.assertTrue(state.is_deleted)
+            self.assertTrue(state.content_hash.startswith('!'))
+
+    def test_video_image_referenced_by_another_trashed_note_survives_purge(self):
+        note, asset, photo, _ = self.publish_note_for_trash()
+        Article.objects.create(
+            title='另一篇笔记', coll_id=self.collection.pk, author=self.owner,
+            content=note.content, is_valid=False,
+        )
+        Article.objects.filter(pk=note.pk).update(is_valid=False)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.client.delete(f'/api/article/trash/{note.pk}').status_code, 200)
+
+        asset.refresh_from_db()
+        self.assertIsNone(asset.linked_article_id)
+        self.assertTrue(photo.is_file())
 
     def test_cleanup_preserves_unowned_directories_and_rejects_job_symlinks(self):
         job = self.create()
