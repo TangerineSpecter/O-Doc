@@ -39,6 +39,11 @@ class EquipmentShoppingTests(TestCase):
         progress.update(job='job.mage', level=16)
         self.profile.progression = progress
         self.profile.save(update_fields=['progression'])
+        # Market listings in this fixture are ordinary, seller-eligible gear.
+        self.seller.progression = {**self.seller.progression, 'level': 99}
+        self.seller.save(update_fields=['progression'])
+        from .combat.archive import append_checkpoint
+        append_checkpoint(self.seller, force=True)
         LifeConfig.objects.update_or_create(pk='admin', defaults={'migrated': True,
             'settings': {**DEFAULTS, 'market_automation_v2': True, 'agent_ids': [self.a.pk, self.b.pk]}})
         self.enterContext(patch('system_settings.agent_world.market_planning.refresh_queue_needs', return_value=0))

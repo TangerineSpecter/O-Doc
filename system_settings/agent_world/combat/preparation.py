@@ -28,6 +28,7 @@ def context(run: Exploration) -> dict:
     loadout = full.get('loadout') or {}
     equipped_ids = set(loadout.values())
     from .equipment_market import preparation_intents
+    from .equipment_protection import above_resident_level
     decided_ids = set(preparation_intents(agent.pk, run.owner_id))
     equipment = []
     for row in full.get('equipment', []):
@@ -36,6 +37,8 @@ def context(run: Exploration) -> dict:
                 and not row.get('retained_for_adventure') and row.get('id') not in equipped_ids):
             continue
         if row.get('id') in decided_ids and row.get('id') not in equipped_ids:
+            continue
+        if row.get('id') not in equipped_ids and above_resident_level(snapshot, profile.progression):
             continue
         equipment.append({
             'id': row.get('id'), 'slot': snapshot.get('slot'), 'name': snapshot.get('name'),

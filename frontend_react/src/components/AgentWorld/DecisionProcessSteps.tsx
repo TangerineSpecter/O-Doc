@@ -6,7 +6,7 @@ export function DecisionProcessSteps({guide}: {guide: DecisionProcessGuide}) {
         <p className="text-sm leading-6 text-slate-600">{guide.introduction}</p>
         <div className="flex flex-wrap gap-2 text-xs text-slate-500">
             <span className="rounded-full bg-orange-50 px-3 py-1 text-orange-700">模型选择 / 概率：有限选项或内容生成</span>
-            <span className="rounded-full bg-slate-100 px-3 py-1">系统判断 / 执行：过滤、概率抽签、到期维护与业务结算</span>
+            <span className="rounded-full bg-slate-100 px-3 py-1">系统判断 / 执行：条件过滤、保护、概率抽签、到期维护与业务结算</span>
         </div>
         <ol aria-label="执行步骤和条件分支" className="space-y-3">
             {guide.steps.map((step, index) => <li key={`${index}-${step.title}`} className="rounded-2xl border border-slate-200 bg-white p-4">

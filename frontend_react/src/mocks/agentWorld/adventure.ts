@@ -14,6 +14,8 @@ const backupWaterStaff:CombatEquipment = {id:'local-backup-water-staff', templat
         equipmentType:'mage_staff', grip:'one_handed', element:'water', level:18, quality:'blue', value:'92.41',
         stats:{magicAttack:57, waterPower:.05, physicalAttack:13, hpMax:110},
         affixes:[{id:'affix.physical_attack',stat:'physicalAttack',value:13},{id:'affix.hp_max',stat:'hpMax',value:110}]}};
+const futureStaff:CombatEquipment = {...backupWaterStaff, id:'local-future-staff', retainedForAdventure:false,
+    snapshot:{...backupWaterStaff.snapshot, name:'待成长的潮汐法杖（本地样例）', level:21, quality:'gold'}};
 export const combatProfiles: CombatProfile[] = residents.map((r, i) => {
     const level = 18 + i;
     const job = ['job.warrior', 'job.ranger', 'job.mage', 'job.priest'][i];
@@ -24,7 +26,7 @@ export const combatProfiles: CombatProfile[] = residents.map((r, i) => {
     attributes: {hpMax: 380, mpMax: 160, physicalAttack: 62, magicAttack: 48, physicalDefense: 32, magicDefense: 28, speed: 24, strength: 30, dexterity: 24, intelligence: 25, vitality: 28, spirit: 20, luck: 12},
     hp: 320, mp: 120, loadout: {weapon: `local-equipment-${i}`}, equipment: [{id: `local-equipment-${i}`, templateId: 'equip.training_sword', bound: true, locked: false, value: '80',
         snapshot: {templateId: 'equip.training_sword', name: '训练木剑', slot: 'weapon', equipmentType: 'generic', grip: 'one_handed', level: 8, quality: 'normal', value: '80', stats: {physicalAttack: 24}, affixes: []}},
-        ...(i===2 ? [backupWaterStaff] : [])],
+        ...(i===2 ? [backupWaterStaff, futureStaff] : [])],
     skills,
     potions: combatCatalog.tables.potions.map(p => ({...p, owned: 8})) as unknown as CombatProfile['potions'],
     materials: combatCatalog.tables.materials.slice(0, 16).map(m => ({...m, owned: 12})) as unknown as CombatProfile['materials'],

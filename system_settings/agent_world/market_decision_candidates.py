@@ -111,6 +111,13 @@ def candidates(owner: str, agent) -> list[dict]:
         rows = listings(owner, {'page': number})
         from system_settings.models import Agent
         sellers = set(Agent.objects.filter(pk__in=[r['seller_id'] for r in rows['items']], archived_at__isnull=True).values_list('pk', flat=True))
+        from .combat.equipment_protection import protected_equipment_ids
+        from .combat.models import EquipmentInstance
+        equipment_ids = {((row.get('item') or {}).get('source') or {}).get('equipment_id')
+                         for row in rows['items']
+                         if ((row.get('item') or {}).get('source') or {}).get('kind') == 'combat_equipment'}
+        protected = protected_equipment_ids(owner, EquipmentInstance.objects.filter(
+            owner_id=owner, pk__in=equipment_ids, sold=False), require_listing_intent=True)
         for row in rows['items']:
             if row['seller_id'] == agent.pk:
                 detail = {key: row[key] for key in ('id', 'version', 'unit_price', 'remaining_quantity', 'created_at')}
@@ -120,6 +127,8 @@ def candidates(owner: str, agent) -> list[dict]:
                         row['remaining_quantity'], detail=detail)
                 continue
             if row['seller_id'] not in sellers:
+                continue
+            if ((row.get('item') or {}).get('source') or {}).get('equipment_id') in protected:
                 continue
             unit = Decimal(row['unit_price'])
             sku = row['item'].get('source', {}).get('sku', '')

@@ -8,6 +8,7 @@ export default function EquipmentCard({
     item,
     worn,
     disabled,
+    protectionNotice,
     onEquip,
     onUnequip,
     onFavorite,
@@ -16,6 +17,7 @@ export default function EquipmentCard({
     item: CombatEquipment;
     worn?: boolean;
     disabled?: boolean;
+    protectionNotice?: string;
     onEquip?: () => void;
     onUnequip?: () => void;
     onFavorite?: () => void;
@@ -142,6 +144,9 @@ export default function EquipmentCard({
                         )}
                         {item.retainedForAdventure && !worn && (
                             <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold text-teal-700">探索备用</span>
+                        )}
+                        {protectionNotice && !worn && (
+                            <span role="note" aria-label={protectionNotice} className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700" title={protectionNotice}>自动保护</span>
                         )}
 
                         {/* 琥珀金币价格徽标（去掉文字，纯金币+数值） */}

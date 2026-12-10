@@ -110,7 +110,7 @@ class CombatView(APIView):
                     if operation['kind']=='buy_potion':
                         with manual_combat_potion_scope(owner,agent.pk):
                             return respond(call_market_tool(names[operation['kind']],arguments,agent))
-                    return respond(call_market_tool(names[operation['kind']],arguments,agent))
+                    return respond(call_market_tool(names[operation['kind']],arguments,agent,owner_manual=True))
             with farm_gate(),transaction.atomic():
                 if self.kind=='config':
                     arguments={k:v for k,v in request.data.items() if k!='key'}

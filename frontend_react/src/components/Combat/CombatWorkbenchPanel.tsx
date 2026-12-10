@@ -132,6 +132,10 @@ export default function CombatWorkbenchPanel({
                                         item={item}
                                         disabled={busy}
                                         worn={isWorn(item.id)}
+                                        protectionNotice={item.snapshot.level > profile.progression.level
+                                            ? item.marketListed ? '装备等级高于居民等级，挂牌暂不能成交，可先撤回'
+                                                : '装备等级高于居民等级，暂不自动出售或上架；仍可手动出售'
+                                            : undefined}
                                         onEquip={() => onInspectEquipment(item)}
                                         onUnequip={() => onInspectEquipment(item, true)}
                                         onFavorite={() =>

@@ -38,12 +38,15 @@ def equipment_candidates(owner: str, actor_id: str, *, listing_ids=None) -> list
     identities.update(profile.loadout.values())
     gears = {item.pk: item for item in EquipmentInstance.objects.filter(
         pk__in=identities, owner_id=owner, sold=False)}
+    from .combat.equipment_protection import protected_equipment_ids
+    protected = protected_equipment_ids(owner, [item for item in gears.values() if item.actor_id != actor_id],
+                                         require_listing_intent=True)
     effective = effective_snapshots(gears.values())
     result, seen = [], set()
     for listing in rows:
         identity = str((listing.item.get('source') or {}).get('equipment_id') or '')
         gear = gears.get(identity)
-        if (not gear or identity in blocked or identity in seen or gear.actor_id != listing.seller_id
+        if (not gear or identity in blocked or identity in protected or identity in seen or gear.actor_id != listing.seller_id
                 or gear.bound or gear.locked or not gear.rules):
             continue
         snapshot = effective[gear.pk]

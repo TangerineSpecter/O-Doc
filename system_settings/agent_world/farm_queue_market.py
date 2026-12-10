@@ -71,7 +71,7 @@ def update_queue(owner: str, actor: str, session, key: str, arguments: dict) -> 
 
 @guarded
 @transaction.atomic
-def queue_trade(session, agent, key: str, operation: dict) -> dict:
+def queue_trade(session, agent, key: str, operation: dict, *, owner_manual=False) -> dict:
     from .market_service import trade
     farm = AgentFarm.objects.select_for_update().filter(pk=agent.pk, owner_id=session.owner_id).first()
     plan = current(farm) if farm else None
@@ -99,7 +99,7 @@ def queue_trade(session, agent, key: str, operation: dict) -> dict:
     linked = eligible and (sku in needed or sku.startswith('seed.')) and not MarketTransaction.objects.filter(pk=key).exists()
     if linked and sum((Decimal(p['amount']) for p in plan['purchases']), Decimal(0)) + cost > Decimal(plan['procurement_limit']):
         raise ValueError('购买超过当天种植计划采购上限，请减少数量或调整未播种意图')
-    result = trade(session, agent, key, operation)
+    result = trade(session, agent, key, operation, owner_manual=owner_manual)
     if linked:
         farm.refresh_from_db(); plan = current(farm)
         plan['purchases'].append({'id': key, 'sku': sku, 'amount': result['total']})

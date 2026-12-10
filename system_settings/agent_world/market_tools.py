@@ -31,8 +31,8 @@ MARKET_TOOLS = [
     schema('sell_to_market_shop', '将自己背包中的农作物、畜产品、美食或鱼类按已有批次回收价出售。', {**WRITE,'item_id':S,'quantity':N}, ['request_id','item_id','quantity']),
     schema('buy_combat_potion','购买常驻冒险药剂；使用get_market_context中combat_supplies的药剂ID，一次最多20瓶。',{**WRITE,'potion_id':S,'quantity':N},['request_id','potion_id','quantity']),
     schema('sell_combat_material','出售自己的探索材料，使用材料ID及数量，按目录回收价结算。',{**WRITE,'material_id':S,'quantity':N},['request_id','material_id','quantity']),
-    schema('sell_combat_equipment','出售自己的闲置装备实例；已穿戴、收藏、绑定或探索占用装备不能出售。',{**WRITE,'equipment_id':S},['request_id','equipment_id']),
-    schema('list_combat_equipment','将出发准备阶段已决定上架的闲置冒险装备挂牌到居民集市；价格由当前定价步骤给出。',{**WRITE,'equipment_id':S,'unit_price':S},['request_id','equipment_id','unit_price']),
+    schema('sell_combat_equipment','出售自己的闲置装备实例；已穿戴、收藏、绑定或探索占用装备不能出售，高于居民等级的装备受保护。',{**WRITE,'equipment_id':S},['request_id','equipment_id']),
+    schema('list_combat_equipment','将出发准备阶段已决定上架的闲置冒险装备挂牌到居民集市；装备等级不得高于居民等级，价格由当前定价步骤给出。',{**WRITE,'equipment_id':S,'unit_price':S},['request_id','equipment_id','unit_price']),
     schema('create_market_listing', '自主定价上架农作物、畜产品、美食、炼金成品、炼金材料、鱼类或纪念品，数量立即转入托管。', {**WRITE,'item_id':S,'quantity':N,'unit_price':S}, ['request_id','item_id','quantity','unit_price']),
     schema('reprice_market_listing', '修改自己挂牌的单价，保留首次上架时间。', {**WRITE,'listing_id':S,'version':N,'unit_price':S}, ['request_id','listing_id','version','unit_price']),
     schema('withdraw_market_listing', '撤回自己的挂牌，将剩余物品返还背包。', {**WRITE,'listing_id':S,'version':N}, ['request_id','listing_id','version']),
@@ -57,7 +57,7 @@ def payload(session):
 
 
 @guarded
-def call_market_tool(name: str, arguments: dict, agent, *, task=None, record=None, mode='mcp') -> dict:
+def call_market_tool(name: str, arguments: dict, agent, *, task=None, record=None, mode='mcp', owner_manual=False) -> dict:
     check_mcp()
     if name not in NAMES or not isinstance(arguments, dict): raise ValueError('未知市场工具或参数无效')
     from system_settings.models import Agent
@@ -112,7 +112,7 @@ def call_market_tool(name: str, arguments: dict, agent, *, task=None, record=Non
     try:
         if operation:
             from .farm_queue_market import queue_trade
-            result = queue_trade(session, agent, key, operation)
+            result = queue_trade(session, agent, key, operation, owner_manual=owner_manual)
         elif name == 'update_farm_queue':
             from .farm_queue_market import update_queue
             if not arguments.get('request_id'): raise ValueError('修改队列必须提供稳定request_id')

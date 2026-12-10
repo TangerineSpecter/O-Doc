@@ -100,7 +100,7 @@ def withdraw_listing(listing, agent, key):
 @transaction.atomic
 def trade(session: MarketSession, agent: Agent, key: str, operation: dict, now=None, *,
           protect_goals=False, retention_sku=None, retention_revision=None,
-          material_recovery_only: bool | None = None) -> dict:
+          material_recovery_only: bool | None = None, owner_manual=False) -> dict:
     if not isinstance(operation,dict) or not isinstance(operation.get('kind'),str):raise ValueError('交易操作格式无效')
     check_mcp()
     at = now or timezone.now()
@@ -115,6 +115,7 @@ def trade(session: MarketSession, agent: Agent, key: str, operation: dict, now=N
     from system_settings.agent_availability import require_active_agent
     require_active_agent(agent)
     owner, kind = session.owner_id, operation['kind']
+    manual_equipment_sale = owner_manual and session.mode == 'mcp'
     retention_free = None
     if retention_sku is not None:
         from .inventory_policy import RetentionChanged
@@ -160,6 +161,9 @@ def trade(session: MarketSession, agent: Agent, key: str, operation: dict, now=N
             pk=operation.get('equipment_id'), owner_id=owner, actor_id=agent.pk, sold=False).first()
         if not gear or gear.bound or gear.locked or gear.pk in profile.loadout.values():
             raise ValueError('只有出发准备阶段已决定上架的闲置装备才能挂牌')
+        from .combat.equipment_protection import above_resident_level
+        if above_resident_level(gear.snapshot, profile.progression):
+            raise ValueError('装备等级高于角色等级，暂不能上架')
         from .combat.equipment_market import pending_preparation_actions
         if gear.pk not in {row['equipment_id'] for row in pending_preparation_actions(owner, agent.pk)
                           if row['action'] == 'list'}:
@@ -184,11 +188,17 @@ def trade(session: MarketSession, agent: Agent, key: str, operation: dict, now=N
                       unit_price=str(listing.unit_price), equipment_id=gear.pk,
                       shop_sell_price=str(gear.value))
     elif kind in ('buy_potion','sell_combat_material','sell_combat_equipment'):
+        if kind == 'sell_combat_equipment' and not manual_equipment_sale:
+            from .combat.equipment_market import preparation_statuses
+            identity = operation.get('equipment_id')
+            if identity in preparation_statuses([agent.pk], owner, equipment_ids=[identity])[agent.pk][1]:
+                raise ValueError('装备的旧出售决定需要在探索准备时重新判断')
         from .combat.market import transact
         def change_combat_money(target, amount, transaction_key, transaction_at):
             return change_money(target,amount,transaction_key,transaction_at,operation_kind=kind)
         result.update(transact(owner,agent,key,operation,change_combat_money,at,
-                               protect_goals=protect_goals, retention_free_rows=retention_free))
+                               protect_goals=protect_goals, retention_free_rows=retention_free,
+                               protect_future=not manual_equipment_sale))
         deltas = result['deltas']
     elif kind == 'buy_shop':
         batch = current_batch(owner, at)

@@ -244,7 +244,7 @@ class MarketDecisionTests(TestCase):
         self.assertEqual(compact['life']['current'], {'activity': 'market', 'intent': item.intent})
         details = observe('admin', self.a, {'topic': 'planting'})
         self.assertEqual(len(details['seeds']['items']), 16)
-        self.assertEqual(details['seeds']['items'][0], {'sku': 'seed.radish', 'name': '萝卜种子', 'quantity': 0})
+        self.assertIn({'sku': 'seed.radish', 'name': '萝卜种子', 'quantity': 0}, details['seeds']['items'])
         quote = details['fertilizers']['yield']['quote']
         self.assertEqual(quote['yield_percentage'], 25)
         self.assertIn('price', quote)

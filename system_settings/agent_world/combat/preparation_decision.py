@@ -105,8 +105,13 @@ def _record_gear_decision(run, item, action, source, target_slot='') -> bool:
             return False
         if action in ('sell', 'list') and (gear.bound or gear.locked):
             return False
-        if action in ('sell', 'list') and gear.pk in decided_for_sale_or_listing(profile.pk):
+        from .equipment_protection import above_resident_level
+        if action in ('sell', 'list') and above_resident_level(gear.snapshot, profile.progression):
             return False
+        if action in ('sell', 'list'):
+            from .equipment_market import preparation_statuses
+            if gear.pk in preparation_statuses([profile.pk], run.owner_id, equipment_ids=[gear.pk])[profile.pk][0]:
+                return False
         if action == 'keep' and (gear.snapshot or {}).get('slot') != 'weapon':
             return False
         if action == 'keep':

@@ -209,7 +209,7 @@ class TournamentTests(TestCase):
         profile = CombatProfile.objects.get(pk=actor.pk)
         SystemSetting.objects.update_or_create(pk='system_mcp_config', defaults={'value': {'enabled': True}})
         session = enter(self.owner, actor, 'reward-sale-session')
-        trade(session, actor, 'reward-sale', {'kind': 'sell_combat_equipment', 'equipment_id': winner.result['equipment_id'], 'quantity': 1})
+        trade(session, actor, 'reward-sale', {'kind': 'sell_combat_equipment', 'equipment_id': winner.result['equipment_id'], 'quantity': 1}, owner_manual=True)
         self.assertTrue(EquipmentInstance.objects.get(pk=winner.result['equipment_id']).sold)
         data = self.exported()
         validate_source(data)

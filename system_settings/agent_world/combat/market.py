@@ -7,7 +7,7 @@ from .facts import append
 from ..inventory_stock import add_stock
 
 
-def transact(owner,agent,key,operation,change_money,at,*,protect_goals=False,retention_free_rows=None):
+def transact(owner,agent,key,operation,change_money,at,*,protect_goals=False,retention_free_rows=None,protect_future=True):
     profile=CombatProfile.objects.select_for_update().filter(pk=agent.pk,owner_id=owner).first()
     if not profile:
         from .profiles import ensure
@@ -43,6 +43,9 @@ def transact(owner,agent,key,operation,change_money,at,*,protect_goals=False,ret
     elif kind=='sell_combat_equipment':
         item=EquipmentInstance.objects.select_for_update().filter(pk=operation.get('equipment_id'),owner_id=owner,actor_id=agent.pk,sold=False).first()
         if not item or item.bound or item.locked or item.pk in profile.loadout.values():raise ValueError('装备不可出售：已穿戴、收藏或绑定')
+        from .equipment_protection import above_resident_level
+        if protect_future and above_resident_level(item.snapshot, profile.progression):
+            raise ValueError('装备等级高于角色等级，暂不能出售')
         from ..market_models import MarketListing
         if MarketListing.objects.filter(owner_id=owner, status='active',
                 item__source__kind='combat_equipment', item__source__equipment_id=item.pk).exists():

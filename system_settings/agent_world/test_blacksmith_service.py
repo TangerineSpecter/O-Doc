@@ -1038,8 +1038,11 @@ class BlacksmithServiceTests(TestCase):
     def test_original_forge_history_survives_market_transfer_and_shop_sale(self):
         from .market_models import MarketSession, MarketRuntime, MarketListing
         from .market_service import trade
-        action, frozen = self.confirmed_action()
+        # Both residents are level 1; use a deterministic level-1 result so this
+        # provenance test exercises an eligible listing rather than future protection.
+        action, frozen = self.confirmed_action('forge-sale-level1-3')
         operation = self.commit(action, frozen)
+        self.assertEqual(operation.result['level'], 1)
         gear_id = operation.result['equipment_id']
         buyer = Agent.objects.create(name='隔离买家', model=self.agent.model)
         ensure('admin', buyer)

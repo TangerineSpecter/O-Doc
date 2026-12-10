@@ -46,13 +46,17 @@ def market_context(owner,agent):
     profile=CombatProfile.objects.filter(pk=agent.pk,owner_id=owner).first()
     catalog=current(profile.catalog_id) if profile else bundled()[0]
     level=profile.progression['level'] if profile else 1
-    from .equipment_market import equipment_listing_ids
+    from .equipment_market import equipment_listing_ids, preparation_statuses
+    from .equipment_protection import above_resident_level
     listed = equipment_listing_ids(owner)
     equipment_rows = EquipmentInstance.objects.filter(actor_id=agent.pk,owner_id=owner,sold=False,
         bound=False,locked=False,retained_for_adventure=False).exclude(pk__in=profile.loadout.values() if profile else [])
     if listed:
         equipment_rows = equipment_rows.exclude(pk__in=listed)
-    equipment=list(equipment_rows.order_by('-created_at','pk').values('id','snapshot','value','catalog_id'))
+    review = preparation_statuses([agent.pk], owner)[agent.pk][1]
+    progression = profile.progression if profile else {'level': 1}
+    equipment=[row for row in equipment_rows.order_by('-created_at','pk').values('id','snapshot','value','catalog_id')
+               if row['id'] not in review and not above_resident_level(row['snapshot'], progression)]
     equipment_effective.annotate_rows(equipment, catalog)
     for row in equipment:
         row.pop('catalog_id', None)
