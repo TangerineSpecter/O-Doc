@@ -157,12 +157,12 @@ def is_asset_used_by_image(resource_id, exclude_image_id=None):
 def get_image_resource_usage(resource_ids=None):
     from article.models import Image
 
-    prefix = RESOURCE_VIEW_PREFIX
-    queryset = Image.objects.filter(is_valid=True, image_url__startswith=prefix)
+    # Historical rows may use absolute URLs, download links or query strings.
+    queryset = Image.objects.filter(is_valid=True, image_url__contains='/api/resource/')
 
     usage = {}
     for image in queryset.only('image_id', 'title', 'coll_id', 'image_url'):
-        resource_id = extract_resource_id_from_view_url(image.image_url)
+        resource_id = extract_resource_id_from_url(image.image_url)
         if not resource_id:
             continue
         if resource_ids is not None and resource_id not in resource_ids:

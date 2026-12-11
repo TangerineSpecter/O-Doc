@@ -65,6 +65,8 @@ export default function ResourcesPage() {
     const [debouncedSearchQuery, setDebouncedSearchQuery] = useState(''); // 防抖后的搜索词
     const [showUnlinkedOnly, setShowUnlinkedOnly] = useState(() => new URLSearchParams(window.location.search).get('linked') === 'false');
     const [showMissingOnly, setShowMissingOnly] = useState(() => new URLSearchParams(window.location.search).get('missing') === 'true');
+    const [showUncompressedOnly, setShowUncompressedOnly] = useState(false);
+    const [excludeImageLibrary, setExcludeImageLibrary] = useState(false);
     const [sort, setSort] = useState<ResourceSort>();
 
     const [visibleData, setVisibleData] = useState<ResourceItem[]>([]);
@@ -114,7 +116,7 @@ export default function ResourcesPage() {
         setSelectedIds(new Set());
         setVisibleData([]);
         fetchResources(1);
-    }, [activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly, sort]);
+    }, [activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly, showUncompressedOnly, excludeImageLibrary, sort]);
 
     // 获取资源列表数据
     const fetchResources = async (pageNum: number) => {
@@ -127,6 +129,8 @@ export default function ResourcesPage() {
                 type: activeTab === 'all' ? undefined : activeTab,
                 linked: showUnlinkedOnly ? false : undefined,
                 missing: showMissingOnly || undefined,
+                uncompressed: showUncompressedOnly || undefined,
+                excludeImageLibrary: excludeImageLibrary || undefined,
                 sort,
                 searchQuery: debouncedSearchQuery || undefined
             };
@@ -175,7 +179,7 @@ export default function ResourcesPage() {
         isLoadingRef.current = true;
         setIsLoading(true);
         fetchResources(page + 1);
-    }, [page, hasMore, activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly, sort]);
+    }, [page, hasMore, activeTab, debouncedSearchQuery, showUnlinkedOnly, showMissingOnly, showUncompressedOnly, excludeImageLibrary, sort]);
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
@@ -317,6 +321,8 @@ export default function ResourcesPage() {
                     type: activeTab === 'all' ? undefined : activeTab,
                     linked: showUnlinkedOnly ? false : undefined,
                     missing: showMissingOnly || undefined,
+                    uncompressed: showUncompressedOnly || undefined,
+                    excludeImageLibrary: excludeImageLibrary || undefined,
                     sort,
                     searchQuery: debouncedSearchQuery || undefined
                 });
@@ -797,6 +803,20 @@ export default function ResourcesPage() {
                             {showUnlinkedOnly ? <Link2Off className="w-3 h-3"/> : <Filter className="w-3 h-3"/>}
                             {showUnlinkedOnly ? '已筛选未关联' : '筛选未关联'}
                         </button>
+                        <button type="button" onClick={() => setShowUncompressedOnly(current => !current)}
+                                aria-pressed={showUncompressedOnly}
+                                title="排除带本系统压缩标记的资源；无法判断导入前是否被压缩"
+                                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-all whitespace-nowrap ${showUncompressedOnly ? 'bg-orange-50 text-orange-700 border-orange-200' : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}>
+                            <Filter className="w-3 h-3"/>
+                            {showUncompressedOnly ? '已筛选未压缩' : '筛选未压缩'}
+                        </button>
+                        <button type="button" onClick={() => setExcludeImageLibrary(current => !current)}
+                                aria-pressed={excludeImageLibrary}
+                                title="隐藏当前关联到图片文集的资源"
+                                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-all whitespace-nowrap ${excludeImageLibrary ? 'bg-orange-50 text-orange-700 border-orange-200' : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'}`}>
+                            <ImageIcon className="w-3 h-3"/>
+                            {excludeImageLibrary ? '已排除图片文集' : '排除图片文集'}
+                        </button>
                         <button type="button"
                                 onClick={() => setSort(current => current === undefined ? '-size' : current === '-size' ? 'size' : undefined)}
                                 aria-pressed={sort !== undefined}
@@ -805,13 +825,15 @@ export default function ResourcesPage() {
                             {sort === '-size' ? <ArrowDownWideNarrow className="w-3 h-3"/> : sort === 'size' ? <ArrowUpNarrowWide className="w-3 h-3"/> : <ArrowDownUp className="w-3 h-3"/>}
                             {sort === '-size' ? '大小：从大到小' : sort === 'size' ? '大小：从小到大' : '按大小排序'}
                         </button>
-                        {(showMissingOnly || showUnlinkedOnly || activeTab !== 'all' || searchQuery) && (
+                        {(showMissingOnly || showUnlinkedOnly || showUncompressedOnly || excludeImageLibrary || activeTab !== 'all' || searchQuery) && (
                             <button
                                 onClick={() => {
                                     setActiveTab('all');
                                     setSearchQuery('');
                                     setShowUnlinkedOnly(false);
                                     setShowMissingOnly(false);
+                                    setShowUncompressedOnly(false);
+                                    setExcludeImageLibrary(false);
                                 }}
                                 className="text-[11px] text-orange-600 hover:underline px-1 whitespace-nowrap ml-auto"
                             >
@@ -821,7 +843,7 @@ export default function ResourcesPage() {
                     </div>
                 </div>
 
-                {(activeTab === 'all' || activeTab === 'image') && !showMissingOnly && !debouncedSearchQuery && (
+                {(activeTab === 'all' || activeTab === 'image') && !showMissingOnly && !showUncompressedOnly && !debouncedSearchQuery && (
                     <PendingArticleIllustrations onSaved={() => {
                         filterVersion.current += 1;
                         void fetchResources(1);

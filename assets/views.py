@@ -142,6 +142,8 @@ class ResourceListView(APIView):
             search_query = request.GET.get('search_query')
             linked = request.GET.get('linked')
             missing = request.GET.get('missing')
+            uncompressed = request.GET.get('uncompressed')
+            exclude_image_library = request.GET.get('exclude_image_library', '').lower() == 'true'
             sort = request.GET.get('sort')
             source_type = request.GET.get('source_type')
             page = int(request.GET.get('page', 1))
@@ -154,11 +156,12 @@ class ResourceListView(APIView):
             quant_usage = get_quant_resource_usage(owner=current_user_id) if linked else None
             # 引用关系只在按关联状态筛选时参与过滤，避免每次翻页都做全库扫描。
             article_usage = None
+            image_usage = get_image_resource_usage() if linked or exclude_image_library else None
             referenced_resource_ids = set()
             if linked:
                 article_usage = get_article_resource_usage()
                 referenced_resource_ids = (
-                    set(article_usage) | set(get_image_resource_usage()) |
+                    set(article_usage) | set(image_usage) |
                     set(get_prompt_resource_usage()) | set(get_agent_resource_usage()) |
                     set(quant_usage) | set(get_diary_resource_usage(owner=current_user_id))
                 )
@@ -186,6 +189,16 @@ class ResourceListView(APIView):
 
             if source_type:
                 queryset = queryset.filter(source_type=source_type)
+
+            if exclude_image_library:
+                queryset = queryset.exclude(id__in=image_usage.keys())
+
+            if uncompressed and uncompressed.lower() == 'true':
+                # Match the exact marker validation used by the displayed compression badge.
+                candidates = queryset.values_list('id', 'metadata')
+                compressed_ids = [asset_id for asset_id, metadata in candidates.iterator()
+                                  if compression_status(metadata) is not None]
+                queryset = queryset.exclude(id__in=compressed_ids)
 
             if missing and missing.lower() == 'true':
                 missing_resource_ids = [
@@ -218,7 +231,8 @@ class ResourceListView(APIView):
             if quant_usage is None:
                 quant_usage = get_quant_resource_usage(page_resource_ids, owner=current_user_id)
             page_diary_usage = get_diary_resource_usage(page_resource_ids, owner=current_user_id)
-            page_image_usage = get_image_resource_usage(page_resource_ids)
+            page_image_usage = ({resource_id: entry for resource_id, entry in image_usage.items() if resource_id in page_resource_ids}
+                                if image_usage is not None else get_image_resource_usage(page_resource_ids))
             page_prompt_usage = get_prompt_resource_usage(page_resource_ids)
             page_agent_usage = get_agent_resource_usage(page_resource_ids)
             page_book_usage = {}

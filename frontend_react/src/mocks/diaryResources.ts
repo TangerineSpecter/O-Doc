@@ -31,6 +31,6 @@ export async function diaryResourceRoute(request: Request, entries: DiaryEntry[]
 }
 export function diaryResourceItems(entries: DiaryEntry[], empty: boolean): ResourceItem[] {
     if (empty) return [];
-    const library = diaryLibraryIds.filter(id => entries.some(entry => entry.imageAssetIds.includes(id))).map(id => ({file: new File([diaryLibraryImage], `${id}.svg`, {type: 'image/svg+xml'}), item: {id, name: '图片文集照片', type: 'image', size: diaryLibraryImage.length, date: new Date().toISOString(), linked: true, fileExists: true, sourceArticle: null, sourceType: 'image'} satisfies ResourceItem}));
+    const library = diaryLibraryIds.filter(id => entries.some(entry => entry.imageAssetIds.includes(id))).map(id => ({file: new File([diaryLibraryImage], `${id}.svg`, {type: 'image/svg+xml'}), item: {id, name: '图片文集照片', type: 'image', size: diaryLibraryImage.length, date: new Date().toISOString(), linked: true, fileExists: true, sourceArticle: null, sourceType: 'image', sourceImage: {id, title: '图片文集照片', collId: 'diary-local-album'}} satisfies ResourceItem}));
     return [...library, ...files.values()].map(({item}) => {const entry = entries.find(e => e.imageAssetIds.includes(item.id)); return {...item, linked: !!entry, sourceDiary: entry ? {id: entry.diaryId, title: entry.title} : null};});
 }

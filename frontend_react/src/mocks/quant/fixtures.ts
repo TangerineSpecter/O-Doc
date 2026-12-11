@@ -1,5 +1,6 @@
 import type {Anthology} from '../../types/api/anthology';
 import type {QuantAttachment, QuantEntryDetail, QuantImplementation, QuantCodeVersion, QuantModels} from '../../types/api/quant';
+import type {ResourceCompression} from '../../types/api/resources';
 
 export const quantCollectionId = 'local-quant';
 export const fixtureTime = '2026-10-22T10:00:00+08:00';
@@ -8,7 +9,7 @@ export const pineSample = `//@version=6\nindicator("Momentum research", overlay=
 export const mql4Sample = `#property strict\n#property indicator_separate_window\n#property indicator_buffers 1\ndouble MomentumBuffer[];\ninput int Lookback = 20;\nint OnInit() { SetIndexBuffer(0, MomentumBuffer); return(INIT_SUCCEEDED); }\nint OnCalculate(const int rates_total, const int prev_calculated, const datetime &time[], const double &open[], const double &high[], const double &low[], const double &close[], const long &tick_volume[], const long &volume[], const int &spread[]) {\n  for(int i=0; i<rates_total-Lookback; i++) MomentumBuffer[i] = close[i]/close[i+Lookback]-1;\n  return(rates_total);\n}\n`;
 export const quantModels: QuantModels = {models: [{id: 'local-model', name: '本地样例模型'}, {id: 'local-alternative', name: '本地样例模型 B'}], defaultModelId: 'local-model'};
 
-export interface MockQuantAsset {id: string; name: string; type: string; mimeType: string; size: number; text: string; dataUrl?: string}
+export interface MockQuantAsset {id: string; name: string; type: string; mimeType: string; size: number; text: string; dataUrl?: string; compression?: ResourceCompression}
 export const quantAssets: MockQuantAsset[] = [
     {id: 'local-quant-script', name: 'momentum.py', type: 'code', mimeType: 'text/plain', size: new TextEncoder().encode(pythonSample).length, text: pythonSample},
     {id: 'local-quant-report', name: '回测条件与结果.csv', type: 'document', mimeType: 'text/csv', size: 126, text: 'symbol,timeframe,start,end,annualReturn,maxDrawdown\nDEMO,1d,2020-01-01,2025-12-31,example,example\n'},

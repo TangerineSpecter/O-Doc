@@ -8,6 +8,8 @@ const makeImage = (id: string, name: string, size: number): ResourceItem => ({
 const images: ResourceItem[] = [
     makeImage('local-compression-river', '河畔旅行.png', 2159439),
     makeImage('local-compression-chongqing', '重庆夜景.png', 3378228),
+    {...makeImage('local-gallery-photo', '图片文集照片.png', 4600000), linked: true,
+        sourceType: 'image', sourceImage: {id: 'local-photo', title: '图片文集照片', collId: 'local-gallery'}},
     {
         ...makeImage('local-compression-processed', '旅行作品.webp', 223566), canCompress: false,
         compression: {originalSize: 2159439, mode: 'quality92'},

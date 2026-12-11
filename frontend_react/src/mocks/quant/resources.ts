@@ -23,11 +23,11 @@ export async function resolveQuantResources(request: Request): Promise<unknown> 
         const state = quantState();
         const allRows: ResourceItem[] = state.assets.map(asset => {
             const entry = state.entries.find(row => row.attachments.some(ref => ref.assetId === asset.id));
-            return {id: asset.id, name: asset.name, type: asset.type, size: asset.size, date: entry?.updatedAt || new Date().toISOString(), linked: Boolean(entry), fileExists: true, sourceArticle: null, sourceType: 'quant', sourceQuant: entry ? {id: entry.id, title: entry.title, collId: entry.collId} : null};
+            return {id: asset.id, name: asset.name, type: asset.type, size: asset.size, date: entry?.updatedAt || new Date().toISOString(), linked: Boolean(entry), fileExists: true, compression: asset.compression || null, canCompress: asset.type === 'image' && !asset.compression && /\.(png|jpe?g)$/i.test(asset.name), sourceArticle: null, sourceType: 'quant', sourceQuant: entry ? {id: entry.id, title: entry.title, collId: entry.collId} : null};
         });
         const empty = mockScenario() === 'empty';
         allRows.unshift(...resourceCompressionItems(empty), ...diaryMockResources(empty), ...videoMockResources(empty));
-        const rows = allRows.filter(row => (!url.searchParams.get('type') || url.searchParams.get('type') === 'all' || row.type === url.searchParams.get('type')) && (!url.searchParams.get('searchQuery') || row.name.toLowerCase().includes(url.searchParams.get('searchQuery')!.toLowerCase())) && (!url.searchParams.has('linked') || row.linked === (url.searchParams.get('linked') === 'true')) && url.searchParams.get('missing') !== 'true');
+        const rows = allRows.filter(row => (!url.searchParams.get('type') || url.searchParams.get('type') === 'all' || row.type === url.searchParams.get('type')) && (!url.searchParams.get('searchQuery') || row.name.toLowerCase().includes(url.searchParams.get('searchQuery')!.toLowerCase())) && (!url.searchParams.has('linked') || row.linked === (url.searchParams.get('linked') === 'true')) && url.searchParams.get('missing') !== 'true' && (url.searchParams.get('uncompressed') !== 'true' || !row.compression) && (url.searchParams.get('excludeImageLibrary') !== 'true' || !row.sourceImage));
         const sort = url.searchParams.get('sort');
         if (sort === 'size' || sort === '-size') {
             const direction = sort === 'size' ? 1 : -1;
@@ -53,7 +53,7 @@ export async function resolveQuantResources(request: Request): Promise<unknown> 
         quantState().assets.push(asset); persistQuantState();
         return {id: asset.id, name: asset.name, type: asset.type, size: asset.size, date: new Date().toISOString(), linked: false, sourceArticle: null, sourceType: 'quant'} satisfies ResourceUploadResponse;
     }
-    const download = path.match(/^\/api\/resource\/download\/([^/]+)$/);
+    const download = path.match(/^\/api\/resource\/(?:download|view)\/([^/]+)$/);
     const remove = path.match(/^\/api\/resource\/delete\/([^/]+)$/);
     if (download || remove) {
         const state = quantState();

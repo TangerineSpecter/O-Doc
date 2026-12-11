@@ -1,4 +1,5 @@
 import {resolveResourceCompression} from './resourceCompression';
+import {resolveQuantResourceCompression} from './quant/resourceCompression';
 import {resolveCreatedArticle} from './createdArticles';
 import {resolveVideoNote} from './videoNotes';
 import {resolveVideoASR} from './videoAsr';
@@ -43,7 +44,7 @@ export const localHandlers = [
                 {code: 503, msg: '本地模拟压缩失败，可切回样例状态重试', data: null}, {status: 503},
             );
         }
-        const compressed = await resolveResourceCompression(request, state === 'empty');
+        const compressed = resolveQuantResourceCompression(request) ?? await resolveResourceCompression(request, state === 'empty');
         if (compressed instanceof Response) return compressed;
         if (compressed !== undefined) return HttpResponse.json({code: 200, msg: '本地样例', data: compressed});
         const createdArticle = await resolveCreatedArticle(request.clone());

@@ -17,6 +17,7 @@ from assets.compression_views import ResourceCompressionView
 from assets.image_compression import compress_image
 from assets.models import Asset
 from assets.views import ResourceDownloadView, ResourceListView, ResourceUploadView
+from article.models import Image as GalleryImage
 from prompts.article_illustration import save_article_illustration
 from prompts.generation import _validate_image_content
 from system_settings.sync_execution import acquire_execution, release_execution
@@ -58,6 +59,66 @@ class ImageCompressionTests(TestCase):
         request = self.factory.post(f'/api/resource/compress/{resource_id}')
         force_authenticate(request, self.user if user is None else user)
         return ResourceCompressionView.as_view()(request, resource_id)
+
+    def test_uncompressed_filter_applies_before_sort_and_pagination(self):
+        self.make_asset()
+        for asset_id, extension, size, metadata, owner in [
+            ('candidate', '.JPG', 10, {}, 'admin'),
+            ('invalid-mark', '.jpeg', 20, {'image_compression': {'mode': 'unknown', 'original_size': 50}}, 'admin'),
+            ('marked', '.png', 30, {'image_compression': {'mode': 'lossless', 'original_size': 50}}, 'admin'),
+            ('webp', '.webp', 40, {}, 'admin'),
+            ('other-owner', '.png', 50, {}, 'other'),
+        ]:
+            Asset.objects.create(id=asset_id, name=asset_id + extension, original_name=asset_id + extension,
+                                 uploader=owner, file_type='image', file_extension=extension,
+                                 file_path='image/' + asset_id + extension, file_size=size,
+                                 file_hash=asset_id, metadata=metadata)
+        Asset.objects.create(id='document', name='document.txt', original_name='document.txt',
+                             uploader='admin', file_type='document', file_extension='.txt',
+                             file_path='document.txt', file_size=25, file_hash='document', metadata={})
+        def get_page(**params):
+            request = self.factory.get('/api/resource/list', {'uncompressed': 'true', **params})
+            force_authenticate(request, self.user)
+            return ResourceListView.as_view()(request).data['data']
+
+        first = get_page(sort='size', page=1, page_size=1)
+        second = get_page(sort='size', page=2, page_size=1)
+        self.assertEqual(first['total'], 5)
+        self.assertEqual([first['list'][0]['id'], second['list'][0]['id']], ['candidate', 'invalid-mark'])
+        self.assertEqual(get_page(search_query='candidate')['total'], 1)
+        self.assertEqual(get_page(type='document')['list'][0]['id'], 'document')
+        self.assertEqual(get_page(search_query='webp')['list'][0]['id'], 'webp')
+        self.assertEqual(get_page(search_query='marked')['total'], 0)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.request_compression('image-test').data['data']['status'], 'compressed')
+        self.assertEqual(get_page()['total'], 4)
+
+    def test_excluding_gallery_resources_uses_active_references_before_pagination(self):
+        self.make_asset()
+        cases = [
+            ('gallery-standard', '/api/resource/view/gallery-standard', True),
+            ('gallery-legacy', 'https://example.com/api/resource/download/gallery-legacy?size=small', True),
+            ('removed-gallery', '/api/resource/view/removed-gallery', False),
+        ]
+        for index, (asset_id, url, active) in enumerate(cases):
+            Asset.objects.create(id=asset_id, name=asset_id + '.png', original_name=asset_id + '.png',
+                                 uploader='admin', file_type='image', file_extension='.png', source_type='image',
+                                 file_path='image/' + asset_id + '.png', file_size=index + 1,
+                                 file_hash=asset_id, metadata={})
+            GalleryImage.objects.create(title=asset_id, image_url=url, coll_id='gallery', is_valid=active)
+        request = self.factory.get('/api/resource/list', {
+            'exclude_image_library': 'true', 'uncompressed': 'true', 'type': 'image', 'sort': 'size', 'page_size': 1,
+        })
+        force_authenticate(request, self.user)
+        result = ResourceListView.as_view()(request).data['data']
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['list'][0]['id'], 'removed-gallery')
+        self.assertTrue(result['hasMore'])
+
+        request = self.factory.get('/api/resource/list', {'search_query': 'gallery-legacy'})
+        force_authenticate(request, self.user)
+        self.assertEqual(ResourceListView.as_view()(request).data['data']['list'][0]['sourceImage']['id'],
+                         GalleryImage.objects.get(title='gallery-legacy').pk)
 
     def test_manual_compression_replaces_bytes_and_syncs_metadata_without_changing_url(self):
         asset = self.make_asset()

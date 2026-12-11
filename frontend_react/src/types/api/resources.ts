@@ -73,6 +73,8 @@ export interface GetResourcesParams {
     searchQuery?: string;
     linked?: boolean;
     missing?: boolean;
+    uncompressed?: boolean;
+    excludeImageLibrary?: boolean;
     sort?: ResourceSort;
     page?: number;
     pageSize?: number;
