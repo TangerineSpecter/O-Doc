@@ -22,6 +22,7 @@ import {
     MAX_ATTACHMENT_SIZE,
     MAX_IMAGE_SIZE,
 } from './editor/editorConfig';
+import type {ArticleCreationSource} from '../types/api/article';
 import type {ArticleTemplate} from '../utils/articleTemplates';
 
 export const useEditor = () => {
@@ -66,6 +67,7 @@ export const useEditor = () => {
     // State: Content
     const [title, setTitle] = useState("未命名文档");
     const [content, setContent] = useState('');
+    const [creationSource, setCreationSource] = useState<ArticleCreationSource>();
     const [contentFormat, setContentFormat] = useState<'markdown' | 'html' | null>(null);
     const [articleAuthor, setArticleAuthor] = useState('');
     const [templateChosen, setTemplateChosen] = useState(false);
@@ -799,6 +801,7 @@ export const useEditor = () => {
                     navigate(`/article/${articleDetail.collId}/${articleDetail.articleId}`, {replace: true});
                     return;
                 }
+                setCreationSource(articleDetail.creationSource);
                 setContentFormat(articleDetail.contentFormat || 'markdown');
                 setArticleAuthor(articleDetail.author);
 
@@ -1081,7 +1084,7 @@ export const useEditor = () => {
         // Refs
         textareaRef, fileInputRef, attachmentInputRef,
         // State
-        articleId, contentFormat, articleAuthor,
+        articleId, creationSource: articleId ? creationSource : undefined, contentFormat, articleAuthor,
         title, setTitle,
         content,
         category, setCategory,

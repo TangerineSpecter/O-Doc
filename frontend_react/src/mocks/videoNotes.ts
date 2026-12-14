@@ -2,7 +2,17 @@ import type {Article, ArticleNode} from '../types/api/article';
 import type {VideoNoteJob} from '../types/api/videoNote';
 import type {RecycleArticleItem} from '../types/api/recycle';
 import type {ResourceItem} from '../types/api/resources';
-import {diaryLibraryImage} from './diaryLibrary';
+
+const monthlySalesFrame = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450">
+<rect width="800" height="450" fill="#112340"/>
+<g fill="#fff" font-family="sans-serif" font-size="32">
+<text x="54" y="74" font-weight="bold">月度销售额（元）</text>
+<path stroke="#506282" d="M54 105H746M54 290H746"/>
+<text x="54" y="175">11 月</text><text x="54" y="253">12 月</text>
+<path stroke="#70bbff" stroke-width="34" d="M195 164h300M195 242h400"/>
+<text x="520" y="175">30,000</text><text x="620" y="253">40,000</text>
+<text x="54" y="375">总计</text><text x="620" y="375" font-weight="bold">70,000</text>
+</g></svg>`;
 
 interface LocalJob extends VideoNoteJob {
     collId: string;
@@ -35,17 +45,48 @@ function finished(collId?: string | null) {
     return read().map(progress).filter(job => job.state === 'completed' && !job.articleDeleted && (!collId || job.collId === collId));
 }
 
+function playback(source: string, stamp: string, seconds: number) {
+    if (!source.includes('bilibili.com/video/')) return stamp;
+    const url = new URL(source);
+    url.searchParams.set('t', String(seconds));
+    return `[${stamp}](${url})`;
+}
+
 function toArticle(job: LocalJob): Article {
     return {id: 1, collId: job.collId, articleId: job.articleId, title: job.title,
         sourceUrl: job.sourceUrl, creationSource: 'video_note', contentFormat: 'markdown', author: 'admin', sort: 0, readCount: 0,
         isValid: true, permission: 'public', createdAt: job.createdAt, updatedAt: job.createdAt,
-        content: job.editedContent ?? `[原视频](${job.sourceUrl})\n\n## 速读\n按月份比较销售额时，把月份放到行区域、销售额放到值区域。\n\n## 配置透视表\n00:32\n\n![视频截图](/api/resource/view/${job.articleId}-frame)\n\n选中包含表头的数据区域，插入数据透视表，确认值字段的汇总方式为求和。`};
+        content: job.editedContent ?? `[原视频](${job.sourceUrl})\n\n## 速读
+
+按月比较销售额，先确认每行对应一笔交易，再用透视表对金额求和。结果异常时，检查金额列是否为文本。
+
+## 从交易明细生成月报
+
+${playback(job.sourceUrl, '00:32', 32)}
+
+日期决定分组方式，金额决定统计口径。把两个字段分别放入行和值区域，就能直接比较各月收入。
+
+1. **选择数据**\u3000选中包含表头的交易记录，插入数据透视表。
+2. **按月分组**\u3000将日期拖到行区域，跨年数据同时保留年份。
+3. **汇总金额**\u3000将销售额放入值区域，选择求和。
+
+![按月统计的销售额](/api/resource/view/${job.articleId}-frame)
+
+## 为什么总额看起来像笔数
+
+${playback(job.sourceUrl, '00:56', 56)}
+
+对照同一批交易，检查值字段的汇总方式。
+
+| 求和 | 计数 |
+| --- | --- |
+| 累加每笔交易的金额，回答卖了多少钱。 | 统计非空记录数，回答有多少笔交易。 |`};
 }
 
 export function videoMockResources(empty: boolean): ResourceItem[] {
     if (empty) return [];
     return read().map(progress).filter(job => job.state === 'completed' && !job.frameDeleted).map(job => ({
-        id: `${job.articleId}-frame`, name: '视频笔记截图.svg', type: 'image', size: diaryLibraryImage.length,
+        id: `${job.articleId}-frame`, name: '视频笔记截图.svg', type: 'image', size: monthlySalesFrame.length,
         date: job.createdAt, linked: !job.articlePurged, fileExists: true, sourceType: 'content',
         sourceArticle: job.articlePurged ? null : {id: job.articleId, title: job.title, collId: job.collId},
     }));
@@ -63,7 +104,7 @@ export async function resolveVideoNote(request: Request, state: string | null) {
     const image = path.match(/^\/api\/resource\/(?:view|download)\/(local-video-[^/]+-frame)$/);
     if (image && request.method === 'GET') {
         return videoMockResources(state === 'empty').some(row => row.id === image[1])
-            ? new Response(diaryLibraryImage, {headers: {'Content-Type': 'image/svg+xml'}})
+            ? new Response(monthlySalesFrame, {headers: {'Content-Type': 'image/svg+xml'}})
             : Response.json({code: 404, msg: '图片不存在'}, {status: 404});
     }
     if (path === '/api/article/trash' || path.startsWith('/api/article/trash/local-video-')) {

@@ -55,7 +55,7 @@ def generate(job, work, progress):
             tmp.replace(cache)
     if not segments:
         raise VideoError('没有识别到语音或字幕，请确认视频内容')
-    overview, notes = write_note(segments, progress)
+    overview, notes = write_note(segments, progress, title or '')
     progress('选择关键截图')
     if video:
         frames, warning = choose_frames(video, work, notes, segments, length)

@@ -1,3 +1,5 @@
+import {rehypeVideoNote} from './videoNoteLayout';
+import './videoNote.css';
 import ReactMarkdown from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
 import rehypeRaw from 'rehype-raw';
@@ -33,12 +35,13 @@ const remarkSoftLineBreaks = () => {
 };
 
 interface ArticleMarkdownProps {
+    videoNote?: boolean;
     content: string;
     components: Record<string, unknown>;
     annotationPlugin: unknown;
 }
 
-export const ArticleMarkdown = ({content, components, annotationPlugin}: ArticleMarkdownProps) => (
+export const ArticleMarkdown = ({videoNote, content, components, annotationPlugin}: ArticleMarkdownProps) => (
     <ReactMarkdown
         remarkPlugins={[remarkQuoteVariants, remarkSoftLineBreaks, remarkGfm, remarkMath]}
         rehypePlugins={[
@@ -46,6 +49,7 @@ export const ArticleMarkdown = ({content, components, annotationPlugin}: Article
             [rehypeSanitize, markdownSanitizeSchema],
             rehypeKatex,
             annotationPlugin as any,
+            ...(videoNote ? [rehypeVideoNote] : []),
         ]}
         components={components as any}
     >

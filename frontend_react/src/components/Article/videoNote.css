@@ -1,0 +1,83 @@
+[data-video-note] > header { margin-bottom: 1.25rem; padding-bottom: 1.25rem; }
+[data-video-note] > header h1 { font-size: clamp(1.5rem, 3vw, 2.1rem); line-height: 1.4; text-wrap: balance; }
+[data-video-note] > article.prose {
+    container-type: inline-size;
+    max-width: none;
+    color: #334155;
+    font-size: 1rem;
+    line-height: 1.85;
+    overflow-wrap: anywhere;
+}
+[data-video-note] .prose p { margin: 0; line-height: inherit; text-align: left; }
+.vn-source { float: right; margin: 1rem 1.2rem .5rem .75rem; position: relative; z-index: 1; }
+.vn-source a, .vn-stamp a { display: inline-flex; align-items: center; gap: .45rem; text-decoration: none; }
+.vn-source a::before, .vn-stamp a::before {
+    content: ""; border: .32rem solid transparent; border-right: none; border-left: .48rem solid currentColor;
+}
+[data-video-note] .vn-source a { color: #0369a1; font-size: .875rem; font-weight: 600; }
+.vn-lead, .vn-topic {
+    --ink: #0369a1;
+    --wash: #e8f6fc;
+    background: var(--wash);
+    padding: 1.1rem 1.25rem;
+    border-radius: 1rem;
+    margin-bottom: 1rem;
+}
+.vn-topic { --ink: #1d4ed8; --wash: #eff6ff; display: grid; gap: .9rem; grid-template-columns: minmax(0, 1fr); }
+.vn-topic:has(ol) { --ink: #4338ca; --wash: #eef2ff; }
+.vn-topic:has(table) { --ink: #0f766e; --wash: #eaf8f6; }
+.vn-title { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+[data-video-note] .vn-title h2 {
+    margin: 0; padding: 0; border: none; color: var(--ink);
+    font-size: 1.2rem; font-weight: 750; line-height: 1.5;
+}
+.vn-lead .vn-title { margin-bottom: .45rem; }
+.vn-stamp { flex: none; font-size: .8rem; font-variant-numeric: tabular-nums; color: #475569; }
+[data-video-note] .vn-stamp a { color: #475569; padding: .15rem .6rem; border-radius: 2rem; background: white; }
+[data-video-note] :is(.vn-source, .vn-stamp) a:hover { color: #c2410c; text-decoration: underline; }
+.vn-topic .vn-body { min-width: 0; background: white; border-radius: .7rem; padding: 1rem 1.2rem; }
+.vn-body > * + * { margin-top: .8rem !important; }
+.vn-body > :is(ul, ol) { padding-left: 1.45rem; margin-bottom: 0; }
+.vn-body > ul > li::marker { color: var(--ink); }
+.vn-body > ol { list-style: none; counter-reset: step; padding-left: 0; }
+.vn-body > ol > li { counter-increment: step; position: relative; padding-left: 2.1rem; margin: .8rem 0 0; }
+.vn-body > ol > li::before {
+    content: counter(step); position: absolute; top: .18rem; left: 0;
+    background: var(--ink); color: white; width: 1.45rem; line-height: 1.45rem;
+    border-radius: 50%; text-align: center; font-size: .8rem; font-weight: bold;
+}
+.vn-body > ol > li:not(:last-child)::after {
+    content: ""; position: absolute; top: 1.8rem; left: .7rem; bottom: -.8rem; border-left: 2px dotted #c7d2fe;
+}
+.vn-body > .not-prose:has(table) { margin-bottom: 0; }
+.vn-body table:has(th:nth-child(2):last-child):not(:has(th:nth-child(3))) { min-width: 0; table-layout: fixed; }
+.vn-body table :is(th, td) { vertical-align: top; line-height: 1.75; }
+.vn-body table th { color: var(--ink); background: var(--wash); }
+.vn-frame { min-width: 0; align-self: start; }
+.vn-preview { cursor: zoom-in; list-style: none; position: relative; }
+.vn-preview::-webkit-details-marker { display: none; }
+.vn-preview::after {
+    content: "↗"; position: absolute; right: .5rem; bottom: .5rem;
+    background: #0f172ac9; color: white; border-radius: .35rem; padding: 0 .42rem;
+}
+.vn-frame[open] { grid-column: 1 / -1; }
+.vn-frame[open] .vn-preview { cursor: zoom-out; }
+.vn-frame[open] .vn-preview::after { content: "↙"; }
+[data-video-note] .vn-preview img { margin: 0 auto; border-radius: .65rem; box-shadow: none; max-height: 65vh; }
+@container (min-width: 640px) {
+    .vn-topic:has(> .vn-frame:not([open])) { grid-template-columns: minmax(0, 1fr) 34%; }
+}
+@container (max-width: 480px) {
+    .vn-lead, .vn-topic, .vn-topic .vn-body { padding: .8rem; }
+    .vn-title { align-items: baseline; }
+    [data-video-note] .vn-title h2 { font-size: 1.05rem; }
+    .vn-source { margin: .7rem .8rem .25rem .5rem; }
+    .vn-body table :is(th, td) { padding: .45rem; }
+}
+@media print {
+    .vn-preview::after { display: none; }
+    .vn-topic { grid-template-columns: minmax(0, 1fr) !important; }
+}
+@container (max-width: 639px) {
+    .vn-frame:not([open]) { width: min(72%, 18rem); }
+}

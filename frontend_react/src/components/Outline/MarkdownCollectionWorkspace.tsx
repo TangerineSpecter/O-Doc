@@ -149,6 +149,7 @@ export default function MarkdownCollectionWorkspace(props: CollectionWorkspacePr
                                 canManage={isAuthenticated}
                                 articleId={activeDocId}
                                 content={articleDetail?.content}
+                                creationSource={articleDetail?.creationSource}
                                 contentFormat={articleDetail?.contentFormat}
                                 collId={articleDetail?.collId}
                                 permission={articleDetail?.permission}

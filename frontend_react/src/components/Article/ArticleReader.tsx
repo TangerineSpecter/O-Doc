@@ -20,7 +20,7 @@ import {useReadStats} from '../../hooks/useReadStats';
 import {syncArticleToRag} from '../../api/rag';
 import {generateArticleMindMap} from '../../api/article';
 import MindMapModal from './MindMapModal';
-import type {MindMapNode} from '@/types/api/article';
+import type {ArticleCreationSource, MindMapNode} from '@/types/api/article';
 import {
     addArticleAnnotationComment,
     createArticleAnnotation,
@@ -158,6 +158,7 @@ const getSelectionPopoverLeft = (x: number, containerWidth: number) => {
 };
 
 export interface ArticleProps {
+    creationSource?: ArticleCreationSource;
     contentFormat?: 'markdown' | 'html';
     collId?: string;
     permission?: 'public' | 'private';
@@ -200,6 +201,7 @@ function MarkdownArticle({
                                     previewResourceImages = false,
                                     scrollContainerId,
                                     onBack,
+                                    creationSource,
                                     contentFormat,
                                     collId,
                                     content,
@@ -800,7 +802,7 @@ function MarkdownArticle({
                         </div>
                     )}
                     <div className={useInlineToc ? 'grid grid-cols-1 justify-center gap-4 2xl:grid-cols-[minmax(0,64rem)_16rem]' : ''}>
-                    <div ref={articlePrintRef} className="article-print-page relative w-full max-w-5xl bg-white rounded-2xl p-5 sm:p-14 shadow-none ring-1 ring-slate-900/5">
+                    <div ref={articlePrintRef} data-video-note={creationSource === 'video_note' || undefined} className="article-print-page relative w-full max-w-5xl bg-white rounded-2xl p-5 sm:p-14 shadow-none ring-1 ring-slate-900/5">
 
                         {/* Header */}
                         <header className="mb-8 border-b border-slate-100 pb-6 sm:mb-10 sm:pb-8">
@@ -870,6 +872,7 @@ function MarkdownArticle({
                             prose-p:text-left sm:prose-p:text-justify prose-p:my-4 sm:prose-p:my-6
                         ">
                             <ArticleMarkdown
+                                videoNote={creationSource === 'video_note'}
                                 content={contentWithSyntax}
                                 components={components}
                                 annotationPlugin={annotationPlugin}

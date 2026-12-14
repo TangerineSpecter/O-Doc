@@ -252,6 +252,7 @@ export default function ReviewReaderModal({
                             scrollContainerId="maintenance-review-reader-scroll"
                             articleId={article.articleId}
                             content={article.content}
+                            creationSource={article.creationSource}
                             contentFormat={article.contentFormat}
                             collId={article.collId}
                             permission={article.permission}

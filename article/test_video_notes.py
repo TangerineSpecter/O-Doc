@@ -17,7 +17,7 @@ from rest_framework.test import APITestCase
 
 from anthology.models import Anthology
 from article.models import Article
-from article.video_notes.frames import choose_frames
+from article.video_notes.frames import chapter_candidates, choose_frames, sample_times
 from article.video_notes.jobs import clean_expired, process, publish
 from article.video_notes.models import VideoNoteJob
 from article.video_notes.sources import normalize, share_url
@@ -84,6 +84,57 @@ class VideoMaterialTests(SimpleTestCase):
         self.assertIn('末段检查总计', content)
         self.assertIn('&t=602', content)
 
+    def test_layout_and_visual_anchor_are_independent_of_playback(self):
+        segments = [[7, 11, '介绍'], [14, 17, '演示']]
+        rows = [{'label': '输入', 'detail': '甲|乙'}, {'label': '输出', 'detail': '结果'}]
+        reply = {'overview': '结论', 'sections': [
+            {'segment': 0, 'heading': '对照', 'body': '差异', 'layout': 'compare', 'items': rows,
+             'visual': '操作结果', 'visual_segment': 1},
+            {'segment': 1, 'heading': '操作', 'body': '过程', 'layout': 'steps', 'items': rows,
+             'visual_segment': 900},
+        ]}
+        with patch('article.video_notes.writing.completion', return_value=reply):
+            overview, notes = write_note(segments, lambda _: None)
+        content = render(URL, overview, notes, segments, {})
+        self.assertIn('| 输入 | 输出 |', content)
+        self.assertIn(r'甲\|乙', content)
+        self.assertIn('2. **输出**', content)
+        self.assertIn('&t=7', content)
+        self.assertEqual(notes[1]['visual_segment'], 1)
+        with patch('article.video_notes.frames.AIService.get_default_image_client_config', return_value={}), \
+             patch('article.video_notes.frames.candidates', return_value=[]) as extract:
+            self.assertEqual(choose_frames(None, None, notes, segments, 17), ({}, ''))
+            extract.assert_called_once_with(None, None, 0, 14, 17, 17, [])
+
+    def test_short_video_groups_fragments_without_losing_details(self):
+        segments = [[i, i + 1, str(i)] for i in range(4)]
+        rows = [{'segment': i, 'heading': str(i), 'body': f'事实{i}',
+                 'items': [{'label': '例子', 'detail': f'样本{i}'}]} for i in range(4)]
+        with patch('article.video_notes.writing.completion', side_effect=[
+            {'sections': rows}, {'overview': '结果', 'groups': [{'heading': '案例', 'ids': [1, 0, 2, 3]}]}
+        ]):
+            overview, notes = write_note(segments, lambda _: None)
+        self.assertEqual(len(notes), 1)
+        content = render(URL, overview, notes, segments, {})
+        self.assertIn('&t=0', content)
+        for i in range(4):
+            self.assertIn(f'样本{i}', content)
+        with patch('article.video_notes.frames.AIService.get_default_image_client_config') as vision:
+            self.assertEqual(choose_frames(None, None, notes, segments, 4), ({}, ''))
+            vision.assert_not_called()
+
+    def test_short_visual_cue_keeps_a_sample_before_delayed_results(self):
+        times = sample_times(10, 11, 20)
+        self.assertIn(10.5, times)
+        self.assertTrue(any(11 < t < 13.5 for t in times))
+        self.assertTrue(all(10 <= t < 10.7 for t in sample_times(10, 11, 10.7)))
+        self.assertEqual(sample_times(10, 11, 10), [])
+
+    def test_frame_budget_prioritizes_hinted_topics_across_video(self):
+        notes = [{'segment': i, 'visual': '图表' if i % 2 else ''} for i in range(10)]
+        self.assertEqual(chapter_candidates(notes, 2)[:2], [1, 9])
+        self.assertEqual(set(chapter_candidates(notes, 2)), {1, 3, 5, 7, 9})
+
     @skipUnless(shutil.which('ffmpeg'), 'requires FFmpeg')
     def test_static_slide_without_scene_change_can_be_selected_only_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -91,7 +142,7 @@ class VideoMaterialTests(SimpleTestCase):
             video = work / 'static.mp4'
             subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
                             'smptebars=size=480x320:rate=2', '-t', '3', '-c:v', 'mpeg4', str(video)], check=True)
-            notes = [{'heading': '图示', 'body': '观察色带', 'segment': 0, 'visual': ''}] * 2
+            notes = [{'heading': '图示', 'body': '观察色带', 'segment': 0, 'visual': '完整色带'}] * 2
             with patch('article.video_notes.frames.AIService.get_default_image_client_config',
                        return_value={'model_id': 1}), patch('article.video_notes.frames.AIService.chat_completion_messages',
                                                            return_value='{"frame":1}') as vision:
