@@ -10,6 +10,7 @@ from openai import AuthenticationError, OpenAI
 
 from system_settings.models import SystemSetting, AIModel
 from .ai_observer import emit_ai_event
+from .completion_options import output_limit_options
 from .thinking import thinking_body
 from .responses_tool_calls import ResponsesToolAdapter, uses_responses_tools
 from .tool_completion_options import tool_thinking_options
@@ -221,7 +222,7 @@ class AIService:
 
     @classmethod
     @model_operation
-    def chat_completion_messages(cls, messages, model_id=None):
+    def chat_completion_messages(cls, messages, model_id=None, *, require_complete=False):
         """执行非流式多轮对话，可指定模型。"""
         try:
             config = cls.get_client_config_for_model(model_id)
@@ -235,6 +236,7 @@ class AIService:
             response = create_completion(client, config, retries=1,
                 model=config['model_name'],
                 messages=messages,
+                **output_limit_options(config, 1200 if require_complete else None),
                 stream=False,
                 extra_body=cls._thinking_options(
                     config,
@@ -243,11 +245,13 @@ class AIService:
                 ) or None,
             ) # type: ignore
 
+            if require_complete and response.choices[0].finish_reason != 'stop':
+                raise RuntimeError('识图输出未完整返回')
             return cls.strip_thinking(response.choices[0].message.content)
         except AuthenticationError as exc:
             cls._raise_authentication_error(exc, config)
         except Exception as e:
-            logger.error(f"AI Messages API Call Error: {e}")
+            logger.error("AI Messages API Call Error: %s", type(e).__name__ if require_complete else e)
             raise e
 
     @classmethod

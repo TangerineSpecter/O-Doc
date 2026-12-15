@@ -34,6 +34,7 @@ export const useArticlePrintExport = (
             printCloneRef.current?.remove();
 
             const clone = articlePrintRef.current.cloneNode(true) as HTMLDivElement;
+            clone.querySelectorAll('[data-private-transcript]').forEach(node => node.remove());
             clone.classList.add('article-print-clone');
             clone.classList.remove('article-print-page');
             document.body.appendChild(clone);

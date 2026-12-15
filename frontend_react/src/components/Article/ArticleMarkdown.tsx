@@ -1,5 +1,6 @@
 import {rehypeVideoNote} from './videoNoteLayout';
 import './videoNote.css';
+import {VideoNoteSection} from './VideoNoteSection';
 import ReactMarkdown from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
 import rehypeRaw from 'rehype-raw';
@@ -51,7 +52,7 @@ export const ArticleMarkdown = ({videoNote, content, components, annotationPlugi
             annotationPlugin as any,
             ...(videoNote ? [rehypeVideoNote] : []),
         ]}
-        components={components as any}
+        components={(videoNote ? {...components, section: VideoNoteSection} : components) as any}
     >
         {content}
     </ReactMarkdown>

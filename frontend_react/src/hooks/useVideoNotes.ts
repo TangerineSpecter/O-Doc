@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from 'react';
-import {createVideoJob, listVideoJobs, retryVideoJob, uploadVideo} from '../api/videoNote';
+import {applyReview, createVideoJob, listVideoJobs, retryVideoJob, uploadVideo} from '../api/videoNote';
 import type {VideoNoteJob} from '../types/api/videoNote';
 import {createRequestKey} from '../utils/requestKey';
 
@@ -7,6 +7,7 @@ export function useVideoNotes(collId: string) {
     const [jobs, setJobs] = useState<VideoNoteJob[]>([]);
     const [text, setText] = useState('');
     const [loading, setLoading] = useState(true);
+    const [uploadPercent, setUploadPercent] = useState<number>();
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [revision, setRevision] = useState(0);
@@ -60,13 +61,14 @@ export function useVideoNotes(collId: string) {
         });
     }
     function upload(id: string, file: File) {
-        if (!file.size || file.size > 512 * 1024 ** 2) {
-            setError('请选择 512 MiB 以内的视频文件');
+        if (!file.size) {
+            setError('请选择非空视频');
             return;
         }
-        return act(() => uploadVideo(id, file));
+        return act(() => uploadVideo(id, file, setUploadPercent)).finally(() => setUploadPercent(undefined));
     }
-    return {jobs, loading, busy, error, text, setText, submit, upload,
+    return {jobs, loading, busy, uploadPercent, error, text, setText, submit, upload,
+        apply: (id: string, revision: string) => act(() => applyReview(id, revision)),
         retry: (id: string) => act(() => retryVideoJob(id)),
         refresh: () => { setError(''); setRevision(r => r + 1); }};
 }

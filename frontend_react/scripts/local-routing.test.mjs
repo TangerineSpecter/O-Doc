@@ -466,3 +466,33 @@ test('deleting a local video note survives reloads and keeps the completed task'
         else Reflect.deleteProperty(globalThis, 'sessionStorage');
     }
 });
+
+test('视频复核期间编辑、删除和恢复只操作原文，旧预览不能覆盖新版本', async t => {
+    location.search = '?mockState=populated';
+    const key = 'odoc-local-video-jobs-v1';
+    const id = 'local-video-test';
+    sessionValues.set(key, JSON.stringify([{id: 'original', articleId: id, collId: 'local',
+        state: 'completed', title: '示例', sourceUrl: 'https://www.bilibili.com/video/BV1dSng63EKx/?p=1'}]));
+    t.after(() => sessionValues.delete(key));
+    async function call(path, method = 'GET', body, status = 200) {
+        const response = await fetch('http://localhost/api/article/' + path, {method,
+            ...(body ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {})});
+        assert.equal(response.status, status, path);
+        return (await response.json()).data;
+    }
+    const review = 'video-notes/jobs/proposal/';
+    await call('video-notes/' + id + '/review', 'POST', {chapter: 0, requestId: 'proposal'});
+    const before = await call(review + 'preview');
+    await call('update/' + id, 'PUT', {content: '手工修改'});
+    assert.equal((await call('detail/' + id)).content, '手工修改');
+    await call(review + 'apply', 'POST', {revision: before.revision}, 409);
+    const current = await call(review + 'preview');
+    assert.equal(current.changed, true);
+    assert.equal(current.original, '手工修改');
+    await call('delete/' + id, 'DELETE');
+    await call('detail/' + id, 'GET', undefined, 404);
+    await call(review + 'apply', 'POST', {revision: current.revision}, 409);
+    await call('trash/' + id + '/restore', 'POST');
+    await call(review + 'apply', 'POST', {revision: current.revision});
+    assert.match((await call('detail/' + id)).content, /^手工修改\n\n## 章节补充/);
+});

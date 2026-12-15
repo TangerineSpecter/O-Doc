@@ -1,4 +1,5 @@
-import {useRef} from 'react';
+import VideoPreview from './VideoPreview';
+import {useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {Film, Loader2, X} from 'lucide-react';
 import {useVideoNotes} from '../../hooks/useVideoNotes';
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export default function VideoNoteModal({collId, onClose, onOpen}: Props) {
+    const [preview, show] = useState<string>();
     const task = useVideoNotes(collId);
     const fileInput = useRef<HTMLInputElement>(null);
     const uploadId = useRef('');
@@ -19,7 +21,7 @@ export default function VideoNoteModal({collId, onClose, onOpen}: Props) {
     return createPortal(<div data-modal-scroll-lock className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/35 p-4"
         onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
         <section role="dialog" aria-modal="true" aria-labelledby="video-note-title"
-            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+            className="max-h-[92dvh] overflow-y-auto scrollbar-hide w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
             <header className="mb-4 flex items-center justify-between">
                 <h2 id="video-note-title" className="flex items-center gap-2 text-lg font-bold text-slate-800">
                     <Film size={20} className="text-orange-500"/>视频笔记
@@ -33,7 +35,7 @@ export default function VideoNoteModal({collId, onClose, onOpen}: Props) {
                     onChange={e => task.setText(e.target.value)}
                     className="mt-2 w-full resize-none rounded-lg border border-slate-200 p-3 text-sm focus:border-orange-400 focus:outline-none"/>
                 <div className="mt-2 flex items-center justify-between gap-3">
-                    <span className="text-xs text-slate-500">关闭弹窗后也会继续处理</span>
+                    <span className="text-xs text-slate-500">{task.uploadPercent == null ? '关闭弹窗后也会继续处理' : `正在上传 ${task.uploadPercent}%`}</span>
                     <button disabled={!task.text.trim() || task.busy}
                         className="rounded-lg bg-orange-500 px-4 py-2 text-sm text-white hover:bg-orange-600 disabled:opacity-50">
                         生成笔记
@@ -50,6 +52,13 @@ export default function VideoNoteModal({collId, onClose, onOpen}: Props) {
                     <p className="truncate font-medium text-slate-800" title={job.title || job.sourceUrl}>{job.title || job.sourceUrl}</p>
                     <p className="mt-1 flex items-center gap-1 text-xs text-slate-500">
                         {job.state === 'running' && <Loader2 size={12} className="animate-spin"/>}{job.stage}</p>
+                    {['running', 'review'].includes(job.state) && <>
+                        <button className="mt-2 text-blue-700" aria-expanded={preview === job.id}
+                            onClick={() => show(preview === job.id ? undefined : job.id)}>
+                            {preview === job.id ? '收起预览' : '查看已生成内容'}
+                        </button>
+                        {preview === job.id && <VideoPreview id={job.id} busy={task.busy} apply={task.apply}/>}
+                    </>}
                     {job.message && <p className="mt-1 text-xs text-slate-600">{job.message}</p>}
                     {job.state === 'completed' && <button className="mt-2 text-orange-700" onClick={() => onOpen(job.articleId)}>打开笔记</button>}
                     {['awaiting_upload', 'failed'].includes(job.state) && <div className="mt-2 flex gap-4">

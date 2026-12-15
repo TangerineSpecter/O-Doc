@@ -21,3 +21,11 @@ class VideoNoteJob(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['owner', 'request_id'], name='video_note_request_once'),
         ]
+
+
+class VideoTranscript(models.Model):
+    """Immutable source timeline, separate from editable and publicly readable Markdown."""
+    article = models.OneToOneField('article.Article', primary_key=True, on_delete=models.CASCADE,
+                                   related_name='video_transcript')
+    timeline = models.JSONField()
+    updated_at = models.DateTimeField(auto_now=True)

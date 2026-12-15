@@ -26,3 +26,35 @@ test('video layout preserves selection offsets for repeated text across chapters
     assert.match(layout, /<details class="vn-frame"/);
     assert.match(layout, /class="vn-source"/);
 });
+
+test('精读保留图片顺序、回看地址和批注文本，编辑后结构不全仍展示全部内容', () => {
+    const content = [
+        '## 图文精读', '![截图](/first)', '**对比** [00:19](https://example.org?t=19)', '观察变化',
+        '![截图](/second)', '**结果** 01:02:03', '查看结果',
+    ].join('\n\n');
+    const render = (value: string, video = true) => renderToStaticMarkup(createElement(ReactMarkdown, {
+        children: value, rehypePlugins: [rehypeRaw, rehypeSanitize, ...(video ? [rehypeVideoNote] : [])],
+    }));
+    const layout = render(content);
+    assert.equal(layout.replace(/<[^>]*>/g, ''), render(content, false).replace(/<[^>]*>/g, ''));
+    assert.match(layout, /data-time="00:19"/);
+    assert.match(layout, /data-time="01:02:03"/);
+    assert.match(layout, /href="https:\/\/example.org\?t=19"/);
+    assert.ok(layout.indexOf('/first') < layout.indexOf('/second'));
+    const edited = render(content + '\n\n手写补充');
+    assert.doesNotMatch(edited, /vn-gallery/);
+    assert.match(edited, /手写补充/);
+});
+
+test('章节内的精读只关联当前章节且不改变文本偏移', () => {
+    const content = ['## 速读', '先看结论', '## 案例', '01:01:00', '原理',
+        '**图文精读**', '![操作](/frame)', '**执行** 01:01:12', '保留操作细节', '## 例外', '01:03:00', '结束',
+    ].join('\n\n');
+    const render = (video: boolean) => renderToStaticMarkup(createElement(ReactMarkdown, {
+        children: content, rehypePlugins: video ? [rehypeVideoNote] : [],
+    }));
+    const html = render(true);
+    assert.match(html, /data-time="01:01:12"/);
+    assert.equal(html.replace(/<[^>]*>/g, ''), render(false).replace(/<[^>]*>/g, ''));
+    assert.ok(html.indexOf('</figure>') < html.indexOf('例外'));
+});

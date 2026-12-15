@@ -1,4 +1,5 @@
-from article.video_notes.views import JobsView, JobActionView
+from article.video_notes.repairs import ChapterReviewView, ApplyReviewView, ProposalImageView
+from article.video_notes.views import JobsView, JobActionView, TranscriptView, PreviewView
 from django.urls import path
 from article.html_note_views import HtmlPreviewView, HtmlConversionView, HtmlDeletionSummaryView
 from article.image_search_views import (
@@ -25,6 +26,11 @@ from article.photo_review_views import ImageReviewListView
 from article.version_views import ArticleVersionDetailView, ArticleVersionListView, ArticleVersionRestoreView
 
 urlpatterns = [
+    path('video-notes/<str:article_id>/review', ChapterReviewView.as_view()),
+    path('video-notes/jobs/<uuid:job_id>/pictures/<int:index>', ProposalImageView.as_view()),
+    path('video-notes/jobs/<uuid:job_id>/apply', ApplyReviewView.as_view()),
+    path('video-notes/<str:article_id>/transcript', TranscriptView.as_view()),
+    path('video-notes/jobs/<uuid:job_id>/preview', PreviewView.as_view()),
     path('video-notes/jobs', JobsView.as_view()),
     path('video-notes/jobs/<uuid:job_id>/upload', JobActionView.as_view(), {'action': 'upload'}),
     path('video-notes/jobs/<uuid:job_id>/retry', JobActionView.as_view(), {'action': 'retry'}),

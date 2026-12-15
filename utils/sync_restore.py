@@ -268,6 +268,16 @@ class SnapshotRestorer:
                 fields = item['fields']
                 fields.setdefault('creation_source', 'imported' if fields.get('content_format') == 'html' else 'unknown')
 
+        # Never replace a private timeline with a partial or wrongly attributed snapshot.
+        from article.video_notes.timeline import valid as valid_timeline
+        authors = {str(row['pk']): row['fields'].get('author') for row in data_list
+                   if row.get('model') == 'article.article'}
+        for row in data_list:
+            if row.get('model') == 'article.videotranscript':
+                author = authors.get(str(row['pk']))
+                if not author or not valid_timeline(row['fields'].get('timeline'), author):
+                    raise SyncError('视频字幕索引损坏或与文章归属不一致，拒绝恢复')
+
         # PromptTemplate points at PromptResultImage, while the result image in
         # turn points at a usage/template. The normal serializer order writes
         # templates before result images, so persist this optional relation only
@@ -342,6 +352,9 @@ class SnapshotRestorer:
                 for model in self._models_for_stale_cleanup():
                     model_label = f"{model._meta.app_label}.{model._meta.model_name}"
                     # 兼容旧快照：此前未导出 auth.User，不能在恢复时删除当前登录账号。
+                    if model_label == 'article.videotranscript' and not full_overwrite:
+                        # Missing from a legacy snapshot means unknown. Article purge cascades.
+                        continue
                     if model in (Group, get_user_model()) and model_label not in remote_pk_map:
                         continue
                     remote_pks = set(remote_pk_map.get(model_label, set()))

@@ -20,6 +20,17 @@ function chapter(heading: Element, nodes: (Element | Text)[]): Element {
         title.children.push(...nodes.slice(0, first), block('div', 'vn-stamp', [stamp]));
         nodes.splice(0, first + 1);
     }
+    const marker = nodes.findIndex(n => {
+        if (n.type !== 'element' || n.tagName !== 'p' || n.children.length !== 1) return false;
+        const first = n.children[0];
+        return first.type === 'element' && first.tagName === 'strong' &&
+            first.children[0]?.type === 'text' && first.children[0].value === '图文精读';
+    });
+    if (marker >= 0) {
+        const slides = gallery(nodes.slice(marker + 1));
+        if (slides) return block('section', 'vn-topic', [title,
+            block('div', 'vn-body', nodes.slice(0, marker)), nodes[marker], slides]);
+    }
     let tail = nodes.length - 1;
     while (tail >= 0 && nodes[tail].type === 'text') tail--;
     const last = nodes[tail];
@@ -54,7 +65,15 @@ export const rehypeVideoNote = () => (tree: Root) => {
     headings.forEach((index, i) => {
         const heading = nodes[index];
         if (heading.type !== 'element') return;
-        const section = chapter(heading, nodes.slice(index + 1, headings[i + 1]));
+        const body = nodes.slice(index + 1, headings[i + 1]);
+        if (heading.children[0]?.type === 'text' && heading.children[0].value === '图文精读') {
+            const slides = gallery(body);
+            if (slides) {
+                output.push(block('div', 'vn-title', [heading]), slides);
+                return;
+            }
+        }
+        const section = chapter(heading, body);
         if (i === 0 && heading.children[0]?.type === 'text' && heading.children[0].value === '速读') {
             section.properties.className = ['vn-lead'];
         }
@@ -62,3 +81,24 @@ export const rehypeVideoNote = () => (tree: Root) => {
     });
     tree.children = output;
 };
+
+// One editable slide consists of an image, a bold title with playback time and a paragraph.
+// Leave manually changed structures in normal document flow rather than hiding unmatched text.
+function gallery(nodes: (Element | Text)[]): Element | undefined {
+    const indices = nodes.flatMap((node, i) => node.type === 'element' ? [i] : []);
+    if (!indices.length || indices.length % 3) return;
+    const slides: Element[] = [];
+    for (let i = 0; i < indices.length; i += 3) {
+        const [picture, title, caption] = indices.slice(i, i + 3).map(index => nodes[index] as Element);
+        const image = picture.children[0];
+        const last = title.children[title.children.length - 1];
+        const stamp = last?.type === 'element' && last.tagName === 'a' ? last.children[0] : last;
+        if (picture.tagName !== 'p' || picture.children.length !== 1 || image?.type !== 'element' ||
+            image.tagName !== 'img' || title.tagName !== 'p' || caption.tagName !== 'p' ||
+            stamp?.type !== 'text' || !/^(?:\d{2}:)?\d{2}:\d{2}$/.test(stamp.value.trim())) return;
+        const slide = block('figure', 'vn-slide', nodes.slice(i ? indices[i] : 0, indices[i + 3]));
+        slide.properties['data-time'] = stamp.value.trim();
+        slides.push(slide);
+    }
+    return block('section', 'vn-gallery', slides);
+}

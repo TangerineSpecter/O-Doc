@@ -34,6 +34,7 @@ import {rehypeArticleAnnotations} from '../../utils/articleAnnotationPlugin';
 import {useAuth} from '../../contexts/AuthContext';
 import {getSafeIframeUrl, getSafeVideoUrl} from '../../utils/markdownSecurity';
 import {useArticlePrintExport} from '../../hooks/useArticlePrintExport';
+import VideoTranscript from './VideoTranscript';
 import {ArticleMarkdown} from './ArticleMarkdown';
 import AuthenticatedResourceImage, {getPreviewResourceId} from './AuthenticatedResourceImage';
 import {isImageAvatarValue} from '../../utils/avatar';
@@ -427,7 +428,7 @@ function MarkdownArticle({
             const resourceId = previewResourceImages ? getPreviewResourceId(String(src || '')) : null;
             return resourceId
                 ? <AuthenticatedResourceImage {...props} resourceId={resourceId}/>
-                : <img {...props} src={src}/>;
+                : <img {...props} loading={creationSource === 'video_note' ? 'lazy' : props.loading} src={src}/>;
         },
         pre: (props: any) => <div className="not-prose">{props.children}</div>,
         p: (props: any) => {
@@ -515,7 +516,7 @@ function MarkdownArticle({
                 />
             );
         }
-    }), [previewResourceImages]);
+    }), [previewResourceImages, creationSource]);
 
     const getSelectionOffsets = () => {
         const root = articleContentRef.current;
@@ -859,6 +860,8 @@ function MarkdownArticle({
                             </div>
                         </header>
 
+                        {creationSource === 'video_note' && isAuthenticated && articleId && author &&
+                            author === userInfo?.userid && !disableLinks && <VideoTranscript key={articleId} id={articleId}/>}
                         {/* Markdown Render */}
                         <article
                             ref={articleContentRef}
@@ -1195,7 +1198,8 @@ function MarkdownArticle({
                     onClick={handleScrollToTop}
                     className={`
                         article-print-hidden
-                        fixed bottom-44 right-10 p-3 
+                        ${creationSource === 'video_note' ? 'hidden md:block' : ''}
+                        fixed bottom-44 right-10 p-3
                         bg-white shadow-[0_4px_12px_rgba(0,0,0,0.08)] rounded-full border border-slate-100 
                         text-slate-400 hover:text-orange-600 hover:border-orange-200 hover:-translate-y-1 hover:shadow-lg 
                         transition-all duration-500 ease-in-out z-40 group

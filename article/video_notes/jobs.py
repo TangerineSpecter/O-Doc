@@ -2,7 +2,6 @@ import hashlib
 import logging
 import shutil
 import tempfile
-import time
 import uuid
 from contextlib import ExitStack
 from datetime import timedelta
@@ -17,20 +16,21 @@ from anthology.models import Anthology
 from article.models import Article
 from assets.models import Asset
 from utils.resource_assets import get_resource_view_url
-from .models import VideoNoteJob
+from .models import VideoNoteJob, VideoTranscript
+from .timeline import timeline
 from .pipeline import generate
-from .storage import UploadNeeded, VideoError, job_directory, remove_job_directory, runtime_root, validate_runtime_root
+from .storage import EXPIRED_REVIEW, UploadNeeded, VideoError, job_directory, remove_job_directory, runtime_root, validate_runtime_root
 from .writing import render
 
 logger = logging.getLogger(__name__)
 
 
-def publish(job, result):
+def publish(job, result, *, expected=None):
     title, source, overview, notes, segments, frames, warning = result
     with ExitStack() as cleanup:
         with transaction.atomic():
             current = VideoNoteJob.objects.select_for_update().get(pk=job.pk)
-            if current.state != 'running':
+            if current.state != ('review' if expected is not None else 'running'):
                 return
             coll = Anthology.objects.select_for_update().filter(pk=job.coll_id, type='article',
                                                                user_id=job.owner, is_valid=True).first()
@@ -42,10 +42,26 @@ def publish(job, result):
                 suffix += 1
                 name = f'{title[:240]}（{suffix}）'
             ids = {idx: uuid.uuid4().hex[:16] for idx in frames}
-            content = render(source, overview, notes, segments, {i: get_resource_view_url(v) for i, v in ids.items()})
-            article = Article.objects.create(title=name, content=content, coll_id=job.coll_id, author=job.owner,
-                                             source_url=job.source_url, creation_source='video_note')
-            for idx, path in frames.items():
+            content = render(source, overview, notes, segments, [(frames[i], get_resource_view_url(v)) for i, v in ids.items()])
+            if expected is not None:
+                from article.version_service import create_article_version
+                from .repairs import revision
+                article = Article.objects.select_for_update().filter(pk=current.article_id, author=current.owner,
+                    coll_id=coll.pk, is_valid=True, creation_source='video_note').first()
+                if not article or revision(article) != expected:
+                    raise VideoError('原笔记已变更')
+                create_article_version(article, source='save', operator_id=current.owner)
+                article.content += '\n\n## 章节补充\n\n' + content.split('## 速读\n\n', 1)[1]
+                article.mind_map = {}
+                article.is_rag_synced = False
+                article.save()
+                name = article.title
+            else:
+                article = Article.objects.create(title=name, content=content, coll_id=job.coll_id, author=job.owner,
+                                                 source_url=job.source_url, creation_source='video_note')
+                VideoTranscript.objects.create(article=article, timeline=timeline(source, segments, notes, current.owner))
+            for idx, frame in frames.items():
+                path = frame.path
                 asset_id = ids[idx]
                 relative = Path('image') / f'{asset_id}.jpg'
                 target = Path(settings.MEDIA_ROOT) / relative
@@ -60,17 +76,15 @@ def publish(job, result):
             coll.count = Article.objects.filter(coll_id=coll.pk, is_valid=True).count()
             coll.save(update_fields=['count', 'updated_at'])
             current.state, current.stage, current.message = 'completed', '已完成', warning
+            if warning:
+                current.stage = '已完成 · 待核对'
             current.article_id, current.title = article.pk, name
             current.save()
         cleanup.pop_all()
 
 
 def process(job, root):
-    started = time.monotonic()
-
     def progress(stage, **changes):
-        if time.monotonic() - started > 7200:
-            raise VideoError('处理超过两小时，请缩短视频后重试')
         VideoNoteJob.objects.filter(pk=job.pk).update(state='running', stage=stage, message='',
                                                        updated_at=timezone.now(), **changes)
     try:
@@ -82,7 +96,13 @@ def process(job, root):
                 raise VideoError('视频处理中间目录超出允许范围')
             shutil.rmtree(attempt, ignore_errors=True)
         with tempfile.TemporaryDirectory(dir=directory, prefix='attempt-') as attempt:
-            result = generate(job, Path(attempt), progress)
+            from utils.token_usage import usage_scope
+            with usage_scope(owner_id=job.owner, capture_content=False):
+                result = generate(job, Path(attempt), progress)
+            if job.article_id:
+                from .repairs import propose
+                propose(directory, job, result)
+                return
             progress('保存文章和截图')
             publish(job, result)
         remove_job_directory(root, job.pk)
@@ -109,8 +129,15 @@ def clean_expired(root):
         with transaction.atomic():
             job = VideoNoteJob.objects.select_for_update().filter(pk=job_id).first()
             # A UUID-shaped name alone does not establish ownership of a directory.
-            if job and (job.state == 'completed' or (job.state in ('failed', 'awaiting_upload') and job.updated_at < cutoff)):
-                remove_job_directory(root, job_id)
+            if not job:
+                continue
+            if job.state in {'failed', 'awaiting_upload', 'review'} and job.updated_at < cutoff:
+                if job.article_id:
+                    job.state, job.stage, job.message = 'expired', EXPIRED_REVIEW, ''
+                    job.save(update_fields=['state', 'stage', 'message', 'updated_at'])
+            elif job.state not in {'completed', 'expired'}:
+                continue
+            remove_job_directory(root, job_id)
 
 
 def tick(clean=False):

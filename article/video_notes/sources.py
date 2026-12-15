@@ -80,7 +80,7 @@ def download(url, target, headers, limit):
     if limit <= 0:
         raise VideoError('视频大小超过单任务上限')
     check_space(target.parent, limit)
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + 1800
     try:
         with requests.Session() as client:
             client.trust_env = False
@@ -132,9 +132,13 @@ def fetch_tracks(info, work, source, has_text):
         if track.get('acodec') != 'none':
             sound = visual
         break
-    if not has_text and not sound and audio:
+    if not sound and audio:
         track = audio[0]
-        sound = download(track['url'], work / 'sound', track_headers(info, track, source), limit)
+        try:
+            sound = download(track['url'], work / 'sound', track_headers(info, track, source), limit)
+        except VideoError:
+            if not has_text:
+                raise UploadNeeded('无法取得完整音轨，请上传本地视频继续') from None
     if not has_text and not sound:
         raise UploadNeeded('无法取得完整音轨，请上传本地视频继续')
     return visual, sound
