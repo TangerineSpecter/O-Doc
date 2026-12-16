@@ -83,7 +83,7 @@ class VideoMaterialTests(SimpleTestCase):
             self.assertEqual(issues, [])
             self.assertIn(7195, times)
 
-    def test_truncated_response_bisects_and_review_tracks_missing_coverage(self):
+    def test_truncated_response_bisects_and_review_appends_additions_without_body_noise(self):
         from article.video_notes.study import extract, review_batch
         from article.video_notes.writing import sections
         from utils.bounded_completion import AIOutputTruncated
@@ -98,20 +98,26 @@ class VideoMaterialTests(SimpleTestCase):
         _, notes = extract(complete, '', {'segments': batch}, sections)
         self.assertEqual([n['body'] for n in notes], ['前半段', '后半段'])
         gaps = []
-        review_batch(lambda *_: {'checked': [0], 'additions': [], 'uncertain': []}, batch, notes, gaps)
-        self.assertEqual(gaps[0][0], 1)
+        review_batch(
+            lambda *_: {'additions': [{'segment': 1, 'label': '补充前提', 'detail': '需显存 8GB'}]},
+            batch, notes, gaps,
+        )
+        self.assertEqual(gaps, [])
+        self.assertIn(('补充前提', '需显存 8GB'), notes[1]['items'])
 
-    def test_visual_only_fact_and_failed_verification(self):
+    def test_verified_selection_keeps_primary_on_audit_timeout(self):
         from article.video_notes.frames import verified_selection
         photo = [(None, None, 10)]
-        trial = {'frame': 1, 'caption': '设置参数'}
+        trial = {'frame': 1, 'title': '参数', 'caption': '设置参数'}
         with patch('article.video_notes.frames.review', side_effect=[
-            trial.copy(), {'frame': 1, 'caption': '设置阈值', 'fact': '单位是毫秒'},
+            trial.copy(), {'frame': 1, 'title': '参数', 'caption': '设置阈值，单位 `ms`'},
             trial.copy(), TimeoutError(),
         ]):
             result = verified_selection(photo, '参数', '演示', '', 1)
-            self.assertEqual(result['fact'], '单位是毫秒')
-            self.assertTrue(verified_selection(photo, '参数', '演示', '', 1)['uncertain'])
+            self.assertEqual(result['caption'], '设置阈值，单位 `ms`')
+            fallback = verified_selection(photo, '参数', '演示', '', 1)
+            self.assertEqual(fallback['caption'], '设置参数')
+            self.assertFalse(fallback.get('uncertain'))
 
     def test_rejected_frame_never_falls_back_to_initial_selection(self):
         from article.video_notes.checkpoints import Checkpoints
@@ -284,6 +290,50 @@ class VideoMaterialTests(SimpleTestCase):
             'overview': '速读', 'sections': [{'heading': '内容', 'segment': 600, 'body': '正文'}]}), self.assertRaises(VideoError):
             write_note([[0, 1, '你好']], lambda s: None)
 
+    def test_rich_markdown_blocks_and_sanitization_without_body_warnings(self):
+        from article.video_notes.frames import frame_budget
+        segments = [[0, 15, '介绍架构'], [15, 40, '终端演示'], [40, 68, '评测对比']]
+        reply = {
+            'overview': '一句话核心结论，支持 `Marlin-2B` 本地运行。',
+            'highlights': [{'label': '协议', 'detail': '采用 `Apache 2.0` 协议'}],
+            'sections': [
+                {
+                    'segment': 0, 'kind': 'concept', 'heading': '架构流程',
+                    'body': '第一段说明原理。\n\n第二段包含公式 $E=mc^2$ 以及 <script>alert(1)</script> 和 ![bad](https://evil.test/x.png) 与 [外链](https://evil.test)。',
+                    'mermaid': 'flowchart LR\n  A[视频] --> B[密集字幕]',
+                },
+                {
+                    'segment': 1, 'kind': 'practice', 'heading': '终端调用',
+                    'body': '两行即可调用。',
+                    'code': {'language': 'py', 'content': 'marlin.caption("video.mp4")\nmarlin.find("video.mp4", "红衣")', 'caption': '核心调用示例'},
+                    'callout': {'variant': 'warning', 'text': '实测 8GB 显存跑全量 bf16 可能吃紧。'},
+                },
+                {
+                    'segment': 2, 'kind': 'comparison', 'heading': '基准对比',
+                    'body': '主要指标如下。',
+                    'table': {'headers': ['模型', '参数量', '定位得分'], 'rows': [['Marlin-2B', '2B', '66.6'], ['基线', '7B', '60.2']]},
+                    'chart': {'type': 'bar', 'title': '定位得分对比', 'data': [['2B', 66.6], ['7B', 60.2], ['13B', 62.1]]},
+                },
+            ],
+        }
+        with patch('article.video_notes.writing.completion', return_value=reply):
+            overview, notes = write_note(segments, lambda _: None)
+        content = render(URL, overview, notes, segments, [(Frame(Path('x'), 50, '终端演示', '调用 `marlin.caption("video.mp4")`'), '/img/1')])
+        self.assertIn('第一段说明原理。\n\n第二段包含公式 $E=mc^2$', content)
+        self.assertIn(r'\<script\>', content)
+        self.assertNotIn('https://evil.test', content)
+        self.assertIn('- **协议**　采用 `Apache 2.0` 协议', content)
+        self.assertIn('```mermaid\nflowchart LR', content)
+        self.assertIn('```python\nmarlin.caption("video.mp4")', content)
+        self.assertIn('> w 实测 8GB 显存跑全量 bf16 可能吃紧。', content)
+        self.assertIn('| 模型 | 参数量 | 定位得分 |', content)
+        self.assertIn('```chart\ntype: bar\ntitle: 定位得分对比', content)
+        self.assertIn('调用 `marlin.caption("video.mp4")`', content)
+        self.assertNotIn('待核对', content)
+        self.assertNotIn('画面补充', content)
+        self.assertEqual(frame_budget(68), 4)
+        self.assertLessEqual(frame_budget(7200), 30)
+
 
 class VideoJobTests(APITestCase):
     def setUp(self):
@@ -328,12 +378,12 @@ class VideoJobTests(APITestCase):
                 return {'overview': '初版速览', 'sections': [
                     {'segment': 0, 'heading': '色块演示', 'body': '先核对背景'}]}
             if prompt.startswith(REVIEW):
-                return {'checked': [0, 1], 'additions': [], 'uncertain': []}
+                return {'additions': []}
             return {'overview': '复核后的速览'}
 
         def vision(*args, **kwargs):
             self.assertIn('初版速览', self.client.get(preview).json()['data']['content'])
-            return json.dumps({'frame': 1, 'title': '图示', 'fact': '矩形区域变化', 'caption': '对照色块'})
+            return json.dumps({'frame': 1, 'title': '图示', 'caption': '对照色块变化'})
 
         with patch('article.video_notes.audio_windows.transcribe', return_value=[
                 [0, 2, '独立字幕原句'], [10, 11, '结尾更正']]), \
@@ -347,8 +397,10 @@ class VideoJobTests(APITestCase):
         self.assertEqual(job.state, 'completed', job.message)
         self.assertEqual(job.message, '')
         article = Article.objects.get(pk=job.article_id)
-        self.assertIn('复核后的速览', article.content)
-        self.assertIn('矩形区域变化', article.content)
+        self.assertIn('初版速览', article.content)
+        self.assertIn('对照色块变化', article.content)
+        self.assertNotIn('画面补充', article.content)
+        self.assertNotIn('待核对', article.content)
         self.assertNotIn('独立字幕原句', article.content)
         self.assertEqual(article.video_transcript.timeline['origins'], ['asr', 'asr'])
         self.assertGreaterEqual(Asset.objects.filter(linked_article=article).count(), 2)
@@ -376,8 +428,20 @@ class VideoJobTests(APITestCase):
                 probe.assert_called_once_with(audio)
                 fill.assert_not_called()
                 self.assertEqual(result[4], rows)
-                self.assertIn('音轨缺失或不可读', str(result[3][0]['issues']))
-                self.assertIn('待核对', result[-1])
+                self.assertNotIn('issues', result[3][0])
+                self.assertIn('音轨缺失或不可读', result[-1])
+
+    def test_trashed_article_does_not_trigger_title_suffix(self):
+        Article.objects.create(title='重复标题', content='旧稿', coll_id=self.collection.pk,
+                               author=self.owner, is_valid=False)
+        job = self.create()
+        job.state = 'running'
+        job.save()
+        publish(job, ('重复标题', URL, '概要', [{'heading': '主题', 'body': '正文', 'segment': 0}],
+                      [[0, 5, '语音']], {}, ''))
+        job.refresh_from_db()
+        self.assertEqual(job.title, '重复标题')
+        self.assertEqual(Article.objects.get(pk=job.article_id).title, '重复标题')
 
     def test_chapter_expiration_blocks_actions_even_for_previously_cleaned_jobs(self):
         note, _, _, _ = self.publish_note_for_trash()

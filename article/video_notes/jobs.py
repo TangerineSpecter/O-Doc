@@ -38,7 +38,7 @@ def publish(job, result, *, expected=None):
                 raise VideoError('目标文集已删除或无法写入')
             name = title[:240]
             suffix = 1
-            while Article.objects.filter(author=job.owner, coll_id=job.coll_id, title=name).exists():
+            while Article.objects.filter(author=job.owner, coll_id=job.coll_id, title=name, is_valid=True).exists():
                 suffix += 1
                 name = f'{title[:240]}（{suffix}）'
             ids = {idx: uuid.uuid4().hex[:16] for idx in frames}
@@ -77,7 +77,7 @@ def publish(job, result, *, expected=None):
             coll.save(update_fields=['count', 'updated_at'])
             current.state, current.stage, current.message = 'completed', '已完成', warning
             if warning:
-                current.stage = '已完成 · 待核对'
+                current.stage = '已完成 · 有提醒'
             current.article_id, current.title = article.pk, name
             current.save()
         cleanup.pop_all()

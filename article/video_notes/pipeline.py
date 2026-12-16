@@ -71,24 +71,25 @@ def generate(job, work, progress):
         if expected_duration and audio_duration + max(3, expected_duration * .02) < expected_duration:
             if not segments:
                 raise UploadNeeded('平台只返回了部分音轨，请上传完整视频继续')
-            issues.append('平台音轨不完整，末段需核对')
+            issues.append('平台音轨不完整，末段语音可能缺失')
         segments, missing = fill_audio(audio, work, audio_duration, segments, cache, progress, start)
         issues.extend(missing)
     else:
-        issues.append('音轨缺失或不可读，平台字幕覆盖范围未经语音核对')
+        issues.append('音轨缺失或不可读，本次仅依据平台字幕生成')
     if not segments:
         if not video or length <= start:
             raise VideoError('没有识别到语音或字幕，请确认视频内容')
         return visual_note(video, work, start, length, cache, progress, issues, source, title)
     if max(length, expected_duration) - segments[-1][1] > 60 and not audio:
-        issues.append(f'{int(segments[-1][1])} 秒之后无字幕')
+        issues.append(f'{int(segments[-1][1])} 秒之后无平台字幕')
     if length and length + 5 < expected_duration:
-        issues.append(f'{int(length)} 秒后缺少画面')
+        issues.append(f'{int(length)} 秒后缺少视频画面')
 
     def preview(summary, parts, index, count):
-        intro = f'已整理 {index}/{count} 批 · 初步速览，画面尚未核对'
-        if isinstance(summary, str):
-            intro += '　' + summary
+        intro = f'已整理 {index}/{count} 批 · 初步速览'
+        text = summary.get('summary', '') if isinstance(summary, dict) else (summary if isinstance(summary, str) else '')
+        if text:
+            intro += '　' + text
         save(work.parent / 'preview.json', {'content': render(source, intro, parts, segments, [])})
 
     gaps = []
@@ -99,36 +100,20 @@ def generate(job, work, progress):
         frames, warning = choose_frames(video, work, notes, segments, length, scenes=scenes, cache=cache,
                                         progress=progress, issues=issues)
     else:
-        frames, warning = {}, '仅取得字幕或音频，未能核对画面'
+        frames, warning = {}, '仅取得字幕或音频，未附视频截图'
     if warning:
         issues.append(warning)
 
-    def chapter(at):
-        return max((n for n in notes if segments[n['segment']][0] <= at),
-                   key=lambda n: n['segment'], default=notes[0])
-
-    for frame in frames.values():
-        part = chapter(frame.second)
-        detail = part.get('parts', [part])[0]
-        detail.setdefault('visual_facts', []).append([frame.title, frame.caption[:240], frame.fact])
-        if frame.fact:
-            part.setdefault('evidence', []).append((frame.second, frame.fact))
-    if frames:
-        progress('结合画面更新全片速览')
-        overview = overview_for(notes, completion, gaps)
     for i, reason in gaps:
         issues.append(f'{int(segments[i][0])} 秒 {reason}')
-    for issue in dict.fromkeys(issues):
-        prefix = issue.split('–')[0].split(' ')[0]
-        chapter(int(prefix) if prefix.isdigit() else 0).setdefault('issues', []).append(issue)
-    message = f'有 {len(set(issues))} 项待核对，详见对应章节' if issues else ''
+    message = '；'.join(dict.fromkeys(issues))[:400]
     return title or '视频笔记', source, overview, notes, Segments(segments, platform), frames, message
 
 
 def visual_note(video, work, start, length, cache, progress, issues, source, title):
     # Empty text is an internal time anchor. It must not become a fabricated transcript.
     segments = [[start, length, '']]
-    notes = [{'heading': '画面演示', 'segment': 0, 'body': '没有可用字幕，请结合下方原图与讲解阅读。'}]
+    notes = [{'heading': '画面演示', 'segment': 0, 'body': '原视频未识别到语音或字幕，以下结合关键画面整理内容。'}]
     scenes = scan(video, length, cache, progress, issues, start)
     frames, warning = choose_frames(video, work, notes, segments, length, scenes=scenes, cache=cache,
                                     progress=progress, issues=issues)
@@ -136,9 +121,9 @@ def visual_note(video, work, start, length, cache, progress, issues, source, tit
         raise VideoError('未取得可用字幕或有效画面，请检查素材和转写模型')
     if warning:
         issues.append(warning)
-    notes[0]['visual_facts'] = [[f.title, f.caption, f.fact] for f in frames.values()]
-    notes[0]['evidence'] = [(f.second, f.fact) for f in frames.values() if f.fact]
+    notes[0]['visual_facts'] = [[f.title, f.caption] for f in frames.values()]
     gaps = []
     overview = overview_for(notes, completion, gaps)
-    notes[0]['issues'] = ['未取得语音字幕', *issues, *(text for _, text in gaps)]
-    return title or '视频笔记', source, overview, notes, segments, frames, '未取得字幕，请核对画面笔记'
+    notices = ['未识别到语音字幕，本次仅依据视频画面生成', *issues, *(text for _, text in gaps)]
+    message = '；'.join(dict.fromkeys(notices))[:400]
+    return title or '视频笔记', source, overview, notes, segments, frames, message

@@ -27,7 +27,7 @@ export const markdownSanitizeSchema: SanitizeSchema = {
         ],
         blockquote: [
             ...(defaultSchema.attributes?.blockquote || []),
-            ['data-quote-variant', 'danger', 'warning', 'info'],
+            ['data-quote-variant', 'danger', 'warning', 'info', 'takeaway'],
         ],
         iframe: [
             'src',

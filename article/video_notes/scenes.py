@@ -25,18 +25,18 @@ def scan_window(video: Path, start: int, length: float) -> list:
             changes.append(at)
         else:
             diff = ImageChops.difference(previous, current)
-            # Detect small edits to an otherwise still slide as well as a full transition.
+            # Detect meaningful slide/UI updates while ignoring subtle motion-graphic jitter.
             pixels = sum(diff.histogram()[35:])
-            if pixels >= 18:
+            if pixels >= 80:
                 pending = at
             elif pending is not None:
-                if pending - changes[-1] >= 1:
+                if pending - changes[-1] >= 3:
                     changes.append(pending)
                 pending = None
-            if at - changes[-1] >= 30 or (pixels > stride * .32 and at - changes[-1] >= 3):
+            if at - changes[-1] >= 60 or (pixels > stride * .32 and at - changes[-1] >= 4):
                 changes.append(at)
         previous = current
-    if pending and pending - changes[-1] >= 1:
+    if pending and pending - changes[-1] >= 3:
         changes.append(pending)
     return changes
 

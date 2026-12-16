@@ -58,3 +58,35 @@ test('章节内的精读只关联当前章节且不改变文本偏移', () => {
     assert.equal(html.replace(/<[^>]*>/g, ''), render(false).replace(/<[^>]*>/g, ''));
     assert.ok(html.indexOf('</figure>') < html.indexOf('例外'));
 });
+
+test('语义章节按内容自动归类并保持批注文本偏移不变', () => {
+    const content = [
+        '[原视频](https://example.org)',
+        '## 速读',
+        '一句话结论。',
+        '- **核心** 要点',
+        '## 工作原理解析',
+        '00:05',
+        '```mermaid\nflowchart LR\nA --> B\n```',
+        '## 快速上手代码',
+        '00:20',
+        '```python\nprint("ok")\n```',
+        '## 方案指标对比',
+        '00:40',
+        '```chart\ntype: bar\ntitle: 对比\nA, 1\nB, 2\nC, 3\n```',
+        '## 注意事项与适用边界',
+        '00:55',
+        '显存至少需要 8GB。',
+    ].join('\n\n');
+    const render = (video: boolean) => renderToStaticMarkup(createElement(ReactMarkdown, {
+        children: content,
+        rehypePlugins: [rehypeRaw, rehypeSanitize, ...(video ? [rehypeVideoNote] : [])],
+    }));
+    const html = render(true);
+    assert.equal(html.replace(/<[^>]*>/g, ''), render(false).replace(/<[^>]*>/g, ''));
+    assert.match(html, /class="vn-lead"/);
+    assert.match(html, /data-kind="concept"/);
+    assert.match(html, /data-kind="practice"/);
+    assert.match(html, /data-kind="comparison"/);
+    assert.match(html, /data-kind="insight"/);
+});
