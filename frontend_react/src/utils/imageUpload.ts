@@ -141,3 +141,17 @@ export const takeCurrentResizeItem = <T extends { id: string }>(
   if (!item || item.id !== itemId) return { next: current, item: null };
   return { next: advanceResizeQueue(current), item };
 };
+
+export const getImageDimensions = (file: File) => new Promise<{ width: number; height: number }>((resolve, reject) => {
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  image.onload = () => {
+    URL.revokeObjectURL(url);
+    resolve({ width: image.naturalWidth, height: image.naturalHeight });
+  };
+  image.onerror = () => {
+    URL.revokeObjectURL(url);
+    reject(new Error('图片无法读取'));
+  };
+  image.src = url;
+});

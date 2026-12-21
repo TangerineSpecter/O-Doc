@@ -21,7 +21,15 @@ export const localHandlers = [
     http.get('/api/prompt/article-illustration/pending', () => HttpResponse.json({code: 200, msg: '本地样例', data: [] satisfies PendingArticleIllustration[]})),
     http.get('https://api.github.com/repos/TangerineSpecter/O-Doc/tags', () => HttpResponse.json([{name: `v${packageJson.version}`, commit: {sha: '0'.repeat(40)}}])),
     http.all('/api/*', async ({request}) => {
-        const state = new URLSearchParams(location.search).get('mockState');
+        const params = new URLSearchParams(location.search);
+        const state = params.get('mockState');
+        const member = params.get('mockRole') === 'member';
+        if (member && request.method === 'GET' && new URL(request.url).pathname === '/api/user/profile') {
+            return HttpResponse.json({code: 200, msg: '本地样例', data: {
+                userid: 'local-user', username: 'local', nickname: '普通用户', email: 'local@example.com',
+                avatar: '/favicon.svg', isStaff: false, isSuperuser: false, isAdmin: false, role: 'user',
+            }});
+        }
         const archivedDetail = new URL(request.url).pathname === '/api/settings/agent-world/combat/explorations/local-exploration/';
         if (state === 'archived-slow' && archivedDetail) await delay(1800);
         if (state === 'archived-error' && archivedDetail) {
@@ -35,7 +43,7 @@ export const localHandlers = [
             if (request.method === 'POST') return localReadDuration(request);
             return HttpResponse.json({code: 200, msg: '成功', data: localStatistics(url, state === 'empty')});
         }
-        if (state === 'error' && (new URL(request.url).pathname === '/api/settings/agent-relations/' || new URL(request.url).pathname.startsWith('/api/message/notifications/') || new URL(request.url).pathname === '/api/settings/config/get_memos_push_config/' || new URL(request.url).pathname.startsWith('/api/settings/providers/') || new URL(request.url).pathname.startsWith('/api/settings/models/') || new URL(request.url).pathname.startsWith('/api/diary/') || new URL(request.url).pathname.startsWith('/api/memo/') || (new URL(request.url).pathname.startsWith('/api/resource/') && new URL(request.url).pathname !== '/api/resource/list') || new URL(request.url).pathname.startsWith('/api/settings/agent-world/') || new URL(request.url).pathname.startsWith('/api/quant/') || new URL(request.url).pathname.startsWith('/api/anthology/') || new URL(request.url).pathname.startsWith('/api/novel/') || new URL(request.url).pathname.startsWith('/api/article/image/') || new URL(request.url).pathname === '/api/settings/locations/' || new URL(request.url).pathname === '/api/article/list')) {
+        if (state === 'error' && (new URL(request.url).pathname === '/api/settings/agent-relations/' || new URL(request.url).pathname.startsWith('/api/message/notifications/') || new URL(request.url).pathname === '/api/settings/config/get_memos_push_config/' || new URL(request.url).pathname.startsWith('/api/settings/providers/') || new URL(request.url).pathname.startsWith('/api/settings/models/') || new URL(request.url).pathname.startsWith('/api/diary/') || new URL(request.url).pathname.startsWith('/api/memo/') || (new URL(request.url).pathname.startsWith('/api/resource/') && new URL(request.url).pathname !== '/api/resource/list') || new URL(request.url).pathname.startsWith('/api/settings/agent-world/') || new URL(request.url).pathname.startsWith('/api/quant/') || new URL(request.url).pathname.startsWith('/api/anthology/') || new URL(request.url).pathname.startsWith('/api/novel/') || new URL(request.url).pathname.startsWith('/api/article/image/') || url.pathname.startsWith('/api/settings/locations/') || new URL(request.url).pathname === '/api/article/list')) {
             return HttpResponse.json({code: 503, msg: '本地模拟接口失败，可切回样例状态重试', data: null}, {status: 503});
         }
         if (url.pathname.startsWith('/api/resource/compress/')) {
@@ -68,8 +76,9 @@ export const localHandlers = [
         const diaryData = await resolveDiaryRoute(request.clone(), state === 'empty');
         if (diaryData instanceof Response) return diaryData;
         if (diaryData !== undefined) return HttpResponse.json({code: 200, msg: '本地样例', data: diaryData});
-        const quantData = await resolveQuantRoute(request.clone());
-        const imageData = quantData === undefined ? await resolveImageGalleryRoute(request.clone(), state === 'empty') : undefined;
+        const quantData = url.pathname.startsWith('/api/anthology/detail/local-photo-')
+            ? undefined : await resolveQuantRoute(request.clone());
+        const imageData = quantData === undefined ? await resolveImageGalleryRoute(request.clone(), state === 'empty', member) : undefined;
         const novelData = quantData === undefined && imageData === undefined ? await resolveNovelReaderRoute(request.clone(), state === 'empty') : undefined;
         const data = quantData !== undefined ? quantData : imageData !== undefined ? imageData : novelData !== undefined ? novelData : await resolveLocalRoute(request);
         if (data instanceof Response) return data;

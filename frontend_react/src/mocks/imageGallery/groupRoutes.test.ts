@@ -174,3 +174,40 @@ test('invalid collection IDs fail before changing local photos', async () => {
         assert.deepEqual(await resolveImageGalleryRoute(request(listPath), false), before);
     }
 });
+
+test('local photo city search, new city, alias, duplicate, merge and unbind', async () => {
+    resetImageGalleryMock();
+    const route = '/api/settings/locations/';
+    const call = (path: string, method: string, body?: unknown) =>
+        resolveImageGalleryRoute(request(route + path, method, body), false);
+    const config = {enabled:true, autoGps:false, username:'example'};
+    assert.deepEqual(await call('service/', 'PUT', config), config);
+    assert.deepEqual(await call('service/', 'GET'), config);
+    const [candidate] = await call('lookup/', 'POST', {query:'广州'}) as import('../../types/api/setting').CityCandidate[];
+    const city = await call('bind/', 'POST', {candidate}) as import('../../types/api/setting').GeoLocation;
+    assert.equal(city.city, '广州');
+    assert.deepEqual(await call('bind/', 'POST', {candidate}), city);
+    assert.deepEqual(await call(city.id + '/', 'GET'), city);
+    await call('bind/', 'POST', {candidate: {...candidate, geonameId: 123}, targetId: city.id});
+    assert.equal(city.bindings.length, 2);
+    await call(city.id + '/unbind/', 'POST', {geonameId: 123});
+    assert.equal(city.bindings.length, 1);
+    await call(city.id + '/merge/', 'POST', {targetId:'local-shanghai'});
+    const list = await call('', 'GET') as import('../../types/api/setting').GeoLocation[];
+    assert.equal(list.length, 1);
+    assert.equal(list[0].bindings[0].geonameId, candidate.geonameId);
+});
+
+test('members can reuse the shared library and add verified standard cities only', async () => {
+    resetImageGalleryMock();
+    const call = (path: string, method: string, body?: unknown) =>
+        resolveImageGalleryRoute(request('/api/settings/locations/' + path, method, body), false, true);
+    const [candidate] = await call('lookup/', 'POST', {query: '大阪'}) as import('../../types/api/setting').CityCandidate[];
+    assert.equal((await call('service/', 'GET') as {username: string}).username, '');
+    assert.equal((await call('service/', 'PUT', {}) as Response).status, 403);
+    assert.equal((await call('local-shanghai/', 'DELETE') as Response).status, 403);
+    assert.equal((await call('bind/', 'POST', {candidate, city: '私自更名'}) as Response).status, 403);
+    assert.equal((await call('bind/', 'POST', {candidate: {...candidate, latitude: '0'}}) as Response).status, 403);
+    assert.equal((await call('bind/', 'POST', {candidate}) as {city: string}).city, '大阪');
+    assert.equal((await call('', 'GET') as unknown[]).length, 2);
+});

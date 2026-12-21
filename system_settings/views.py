@@ -86,7 +86,8 @@ from .mcp_skill_views import (
 )
 
 
-from .ai_views import AIModelViewSet, AIProviderViewSet, GeoLocationViewSet
+from .ai_views import AIModelViewSet, AIProviderViewSet
+from .photo_location_views import GeoLocationViewSet
 
 
 def _json_safe(value):

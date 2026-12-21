@@ -1,3 +1,7 @@
+import {readPhotoExifMetadata} from './photoExif';
+import {gpsKey, boundCity, matches, possibleMatch} from './photoCities';
+import type {GeoLocation, CityCandidate} from '../types/api/setting';
+
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -173,4 +177,53 @@ test('aborting the resize queue drops remaining oversized files', () => {
   const skipped = takeCurrentResizeItem(queued, 'one');
   assert.equal(skipped.next.items.length, 2);
   assert.deepEqual(emptyResizeQueue(), { items: [], total: 0 });
+});
+
+function gpsFile(little: boolean, badDenominator = false) {
+  const bytes = new Uint8Array(140);
+  bytes.set([255, 216, 255, 225, 0, 136, 69, 120, 105, 102, 0, 0]);
+  const tiff = new DataView(bytes.buffer, 12);
+  const short = (offset: number, value: number) => tiff.setUint16(offset, value, little);
+  const long = (offset: number, value: number) => tiff.setUint32(offset, value, little);
+  short(0, little ? 0x4949 : 0x4d4d); short(2, 42); long(4, 8);
+  short(8, 1); short(10, 0x8825); short(12, 4); long(14, 1); long(18, 26);
+  short(26, 4);
+  for (let i = 0; i < 4; i++) {
+    const pos = 28 + i * 12;
+    short(pos, i + 1); short(pos + 2, i % 2 ? 5 : 2); long(pos + 4, i % 2 ? 3 : 2);
+    if (i % 2) long(pos + 8, i === 1 ? 80 : 104);
+    else tiff.setUint8(pos + 8, i === 0 ? 83 : 87);
+  }
+  [41, 30, 0, 28, 15, 0].forEach((n, i) => {
+    long(80 + i * 8, n);
+    long(84 + i * 8, badDenominator && i === 1 ? 0 : 1);
+  });
+  return new File([bytes], 'photo.jpg', {type:'image/jpeg'});
+}
+
+test('GPS reads both TIFF byte orders and hemisphere signs, rejects invalid or missing coordinates', async () => {
+  for (const little of [true, false]) {
+    assert.deepEqual((await readPhotoExifMetadata(gpsFile(little))).gps, {latitude: -41.5, longitude: -28.25});
+    assert.equal((await readPhotoExifMetadata(gpsFile(little, true))).gps, undefined);
+  }
+  assert.equal((await readPhotoExifMetadata(new File(['no exif'], 'photo.png'))).gps, undefined);
+});
+
+test('GPS queries deduplicate identical coordinates regardless of group order', () => {
+  const a = {latitude: 41, longitude: 28};
+  const b = {latitude: 31, longitude: 121};
+  assert.equal(gpsKey([a, b, b]), gpsKey([b, a]));
+  assert.notEqual(gpsKey([a]), gpsKey([b]));
+});
+
+test('city matching uses bindings for identity and proximity only for suggestions', () => {
+  const item: CityCandidate = {country: '土耳其', countryCode: 'TR', geonameId: 745044, geonameName: '伊斯坦堡',
+    originalName: 'Istanbul', adminName: '伊斯坦布尔', latitude: '41.01384', longitude: '28.94966'};
+  const old: GeoLocation = {country: '土耳其', city: '伊城', latitude: '41.01', longitude: '28.958', id: 'old', photoCount: 0, bindings: []};
+  assert.equal(boundCity([old], item), undefined);
+  assert.ok(possibleMatch(old, item));
+  assert.ok(!possibleMatch({...old, country:'法国'}, item));
+  old.bindings.push(item, {...item, geonameId: 99});
+  assert.equal(boundCity([old], {...item, geonameId: 99})?.id, 'old');
+  assert.ok(['伊城','istanbul','伊斯坦堡'].every(q => matches(old, q)));
 });

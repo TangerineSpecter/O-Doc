@@ -12,6 +12,8 @@ import {
   getTopoJsonObjectName,
 } from '../../utils/geo';
 
+const tooltipText = (value: string) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 const getMapAssetUrl = (fileName: string) => `${import.meta.env.BASE_URL}maps/${fileName}`;
 
 interface CountrySummary {
@@ -155,7 +157,9 @@ function LocationChartMap({ points }: { points: LocationPoint[] }) {
 
   const mapView = useMemo(() => {
     if (!selectedCountryIso) {
-      return { center: [104, 35] as [number, number], zoom: 3.2 };
+      return visiblePoints.every(point => getCountryIso3(point.country) === 'CHN')
+        ? { center: [104, 35] as [number, number], zoom: 3.2 }
+        : { zoom: 1 };
     }
 
     if (visiblePoints.length === 0) {
@@ -338,6 +342,7 @@ function LocationChartMap({ points }: { points: LocationPoint[] }) {
     }));
     const scatterData = visiblePoints.map(point => ({
       name: `${point.country} · ${point.city}`,
+      countryId: getCountryIso3(point.country) || findRegionByCoordinate(worldGeoJson, point.longitude, point.latitude)?.properties?.id,
       value: [point.longitude, point.latitude, point.count],
       displayName: `${point.country} · ${point.city}`,
       count: point.count,
@@ -353,8 +358,8 @@ function LocationChartMap({ points }: { points: LocationPoint[] }) {
           if (!displayName) return '';
           const count = datum.count || (Array.isArray(datum.value) ? datum.value[2] : datum.value);
           const countText = count ? `<br/>${count} 张图片` : '';
-          const locationText = datum.locationNames ? `<br/>地点：${datum.locationNames}` : '';
-          return `${displayName}${locationText}${countText}`;
+          const locationText = datum.locationNames ? `<br/>地点：${tooltipText(datum.locationNames)}` : '';
+          return `${tooltipText(displayName)}${locationText}${countText}`;
         },
       },
       geo: {
@@ -430,7 +435,7 @@ function LocationChartMap({ points }: { points: LocationPoint[] }) {
 
     const handleClick = (params: any) => {
       if (!selectedCountryIso) {
-        const countryId = params?.name;
+        const countryId = params?.data?.countryId || params?.name;
         const summary = countrySummaries.find(item => item.iso3 === countryId);
         if (summary && visitedCountryIds.has(summary.iso3)) {
           setSelectedCountryIso(summary.iso3);
@@ -456,6 +461,7 @@ function LocationChartMap({ points }: { points: LocationPoint[] }) {
     selectedCountryIso,
     visiblePoints,
     visitedCountryIds,
+    worldGeoJson,
     worldMapReady,
   ]);
 

@@ -535,7 +535,30 @@ export interface RuntimeInfo {
     uptimeSeconds: number;
 }
 
+export interface CityBinding {
+    geonameId: number;
+    countryCode: string;
+    geonameName: string;
+    originalName: string;
+    adminName: string;
+}
+
+export interface CityCandidate extends CityBinding {
+    proof?: string;
+    country: string;
+    latitude: string;
+    longitude: string;
+}
+
+export interface CityService {
+    enabled: boolean;
+    autoGps: boolean;
+    username: string;
+}
+
 export interface GeoLocation {
+    bindings: CityBinding[];
+    photoCount: number;
     id: string;
     country: string;
     city: string;

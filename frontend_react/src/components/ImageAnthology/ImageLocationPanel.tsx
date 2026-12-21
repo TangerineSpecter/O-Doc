@@ -60,7 +60,7 @@ export default function ImageLocationPanel({
         </div>
 
         <div className="relative mt-5">
-          <div className="max-h-[34rem] space-y-2 overflow-auto pb-6 pr-1">
+          <div className="max-h-[34rem] space-y-2 overflow-auto scrollbar-hide pb-6 pr-1">
             {locationCountryGroups.length > 0 ? locationCountryGroups.map(group => (
               <div key={group.country} className="overflow-hidden rounded-lg bg-white">
                 <button

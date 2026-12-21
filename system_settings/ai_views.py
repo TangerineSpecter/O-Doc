@@ -9,8 +9,9 @@ from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 
-from system_settings.models import Agent, AIModel, AIProvider, GeoLocation
-from system_settings.serializers import AIModelSerializer, AIProviderSerializer, GeoLocationSerializer
+from system_settings.models import Agent, AIModel, AIProvider
+from system_settings.serializers import AIModelSerializer, AIProviderSerializer
+from .photo_location_views import GeoLocationViewSet  # noqa: F401 兼容原导入路径
 from utils.response_utils import success_result, valid_result
 from utils.web_parser import WebParserError, _fetch_resource
 
@@ -341,35 +342,4 @@ class AIModelViewSet(viewsets.ModelViewSet):
                     continue
                 agent.mcp_servers = [item for item in agent.mcp_servers if item != server_id]
                 agent.save(update_fields=['mcp_servers', 'updated_at'])
-        return success_result()
-
-
-class GeoLocationViewSet(viewsets.ModelViewSet):
-    """地理位置配置接口"""
-
-    queryset = GeoLocation.objects.all()
-    serializer_class = GeoLocationSerializer
-
-    def list(self, request, *args, **kwargs):
-        queryset = self.filter_queryset(self.get_queryset())
-        serializer = self.get_serializer(queryset, many=True)
-        return success_result(serializer.data)
-
-    def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
-        return success_result(serializer.data)
-
-    def update(self, request, *args, **kwargs):
-        partial = kwargs.pop('partial', False)
-        instance = self.get_object()
-        serializer = self.get_serializer(instance, data=request.data, partial=partial)
-        serializer.is_valid(raise_exception=True)
-        self.perform_update(serializer)
-        return success_result(serializer.data)
-
-    def destroy(self, request, *args, **kwargs):
-        instance = self.get_object()
-        self.perform_destroy(instance)
         return success_result()

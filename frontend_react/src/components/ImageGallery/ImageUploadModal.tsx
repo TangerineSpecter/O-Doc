@@ -6,12 +6,13 @@ import { uploadResource } from '../../api/resources';
 import { createImage, generateImageDescription, updateImage } from '../../api/image';
 import type { Image } from '../../api/image';
 import { AIConfigError, recommendImageTagsWithAI } from '../../api/ai';
-import { GeoLocation, getGeoLocations } from '../../api/setting';
+import {CityPicker} from '../PhotoCities/CityPicker';
 import { getImageUploadConfig, ImageUploadConfig } from '../../api/setting';
 import { useToast } from '../common/ToastProvider';
-import { SettingsSelect } from '../Settings/SettingsSelect';
+import {readPhotoExifMetadata} from '../../utils/photoExif';
+import type {Coordinates} from '../../api/photoCities';
 import ImageResizeModal from './ImageResizeModal';
-import { imageExceedsUploadLimit } from '../../utils/imageUpload';
+import { imageExceedsUploadLimit, getImageDimensions } from '../../utils/imageUpload';
 import {useEscapeDismissal} from '../../hooks/useEscapeDismissal';
 
 interface ImageUploadModalProps {
@@ -24,133 +25,8 @@ interface ImageUploadModalProps {
   onConvertToGroup?: (image: Image) => void;
 }
 
-export interface PhotoExifMetadata {
-  shootingDate?: string;
-  focalLength?: string;
-}
-
-const parseExifDate = (value: string) => {
-  const match = value.trim().match(/^(\d{4}):(\d{2}):(\d{2})(?:\s+\d{2}:\d{2}:\d{2})?/);
-  return match ? `${match[1]}-${match[2]}-${match[3]}` : '';
-};
-
-const readExifString = (view: DataView, offset: number, count: number) => {
-  const chars: string[] = [];
-  for (let index = 0; index < count; index += 1) {
-    const charCode = view.getUint8(offset + index);
-    if (charCode === 0) break;
-    chars.push(String.fromCharCode(charCode));
-  }
-  return chars.join('');
-};
-
-const readExifRational = (view: DataView, offset: number, littleEndian: boolean) => {
-  const numerator = view.getUint32(offset, littleEndian);
-  const denominator = view.getUint32(offset + 4, littleEndian);
-  if (!denominator) return 0;
-  return numerator / denominator;
-};
-
-const parseExifIfd = (
-  view: DataView,
-  tiffStart: number,
-  ifdOffset: number,
-  littleEndian: boolean,
-  metadata: PhotoExifMetadata
-) => {
-  if (ifdOffset <= 0 || tiffStart + ifdOffset + 2 > view.byteLength) return 0;
-
-  const entryCount = view.getUint16(tiffStart + ifdOffset, littleEndian);
-  let exifIfdOffset = 0;
-
-  for (let index = 0; index < entryCount; index += 1) {
-    const entryOffset = tiffStart + ifdOffset + 2 + index * 12;
-    if (entryOffset + 12 > view.byteLength) break;
-
-    const tag = view.getUint16(entryOffset, littleEndian);
-    const type = view.getUint16(entryOffset + 2, littleEndian);
-    const count = view.getUint32(entryOffset + 4, littleEndian);
-    const valueOffset = entryOffset + 8;
-    const valuePointer = view.getUint32(valueOffset, littleEndian);
-
-    if ((tag === 0x9003 || tag === 0x9004) && type === 2 && count > 0 && !metadata.shootingDate) {
-      const stringOffset = count <= 4 ? valueOffset : tiffStart + valuePointer;
-      if (stringOffset + count <= view.byteLength) {
-        const parsedDate = parseExifDate(readExifString(view, stringOffset, count));
-        if (parsedDate) metadata.shootingDate = parsedDate;
-      }
-    }
-
-    if (tag === 0x920a && type === 5 && !metadata.focalLength) {
-      const rationalOffset = tiffStart + valuePointer;
-      if (rationalOffset + 8 <= view.byteLength) {
-        const focal = readExifRational(view, rationalOffset, littleEndian);
-        if (focal > 0) metadata.focalLength = String(Math.round(focal));
-      }
-    }
-
-    if (tag === 0x8769 && type === 4) {
-      exifIfdOffset = valuePointer;
-    }
-  }
-
-  return exifIfdOffset;
-};
-
-export const readPhotoExifMetadata = async (file: File): Promise<PhotoExifMetadata> => {
-  if (!/jpe?g$/i.test(file.name) && !['image/jpeg', 'image/jpg'].includes(file.type)) return {};
-
-  const buffer = await file.arrayBuffer();
-  const view = new DataView(buffer);
-  if (view.byteLength < 4 || view.getUint16(0) !== 0xffd8) return {};
-
-  let offset = 2;
-  while (offset + 4 <= view.byteLength) {
-    if (view.getUint8(offset) !== 0xff) break;
-
-    const marker = view.getUint8(offset + 1);
-    const segmentLength = view.getUint16(offset + 2);
-    const segmentStart = offset + 4;
-    const segmentEnd = segmentStart + segmentLength - 2;
-
-    if (marker === 0xe1 && segmentEnd <= view.byteLength) {
-      const header = readExifString(view, segmentStart, 6);
-      if (header !== 'Exif') return {};
-
-      const tiffStart = segmentStart + 6;
-      const byteOrder = readExifString(view, tiffStart, 2);
-      const littleEndian = byteOrder === 'II';
-      if (!littleEndian && byteOrder !== 'MM') return {};
-      if (view.getUint16(tiffStart + 2, littleEndian) !== 42) return {};
-
-      const metadata: PhotoExifMetadata = {};
-      const firstIfdOffset = view.getUint32(tiffStart + 4, littleEndian);
-      const exifIfdOffset = parseExifIfd(view, tiffStart, firstIfdOffset, littleEndian, metadata);
-      if (exifIfdOffset) {
-        parseExifIfd(view, tiffStart, exifIfdOffset, littleEndian, metadata);
-      }
-      return metadata;
-    }
-
-    offset = segmentEnd;
-  }
-
-  return {};
-};
-
-export const getImageDimensions = (file: File) => new Promise<{ width: number; height: number }>((resolve, reject) => {
-  const url = URL.createObjectURL(file);
-  const image = new Image();
-  image.onload = () => {
-    URL.revokeObjectURL(url);
-    resolve({ width: image.naturalWidth, height: image.naturalHeight });
-  };
-  image.onerror = () => {
-    URL.revokeObjectURL(url);
-    reject(new Error('图片无法读取'));
-  };
-  image.src = url;
-});
+export {readPhotoExifMetadata, type PhotoExifMetadata} from '../../utils/photoExif';
+export {getImageDimensions} from '../../utils/imageUpload';
 
 const DEFAULT_IMAGE_UPLOAD_CONFIG: ImageUploadConfig = { maxLongEdge: 2048, maxFileSizeMb: 10 };
 
@@ -171,8 +47,9 @@ export default function ImageUploadModal({
   const [country, setCountry] = useState('');
   const [city, setCity] = useState('');
   const [placeName, setPlaceName] = useState('');
+  const [cityPending, setCityPending] = useState(false);
   const [locationId, setLocationId] = useState('');
-  const [locations, setLocations] = useState<GeoLocation[]>([]);
+  const [gps, setGps] = useState<Coordinates>();
   const [focalLength, setFocalLength] = useState('');
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState('');
@@ -220,20 +97,6 @@ export default function ImageUploadModal({
   const selectedDate = shootingTime ? dayjs(shootingTime) : null;
   const calendarStart = pickerMonth.startOf('month').startOf('week');
   const calendarDays = Array.from({ length: 42 }, (_, index) => calendarStart.add(index, 'day'));
-  const countryOptions = useMemo(() => {
-    const countries = Array.from(new Set(locations.map(location => location.country))).sort((a, b) => a.localeCompare(b));
-    return countries.map(value => ({ value, label: value }));
-  }, [locations]);
-  const cityOptions = useMemo(() => {
-    return locations
-      .filter(location => location.country === country)
-      .sort((a, b) => a.city.localeCompare(b.city))
-      .map(location => ({
-        value: location.id,
-        label: location.city,
-      }));
-  }, [country, locations]);
-
   const updateDatePickerPosition = () => {
     const button = dateButtonRef.current;
     if (!button) return;
@@ -269,9 +132,14 @@ export default function ImageUploadModal({
     setFocalLength(value.replace(/\D/g, ''));
   };
 
+  const metadataVersion = useRef(0);
   const applyPhotoMetadata = async (sourceFile: File) => {
     try {
+      const version = ++metadataVersion.current;
+      setGps(undefined);
       const metadata = await readPhotoExifMetadata(sourceFile);
+      if (metadataVersion.current !== version) return;
+      setGps(metadata.gps);
       let filledCount = 0;
 
       if (metadata.shootingDate && !shootingTime) {
@@ -294,6 +162,7 @@ export default function ImageUploadModal({
   };
 
   const resetForm = () => {
+    setGps(undefined);
     setFile(null);
     setPreview('');
     setTitle('');
@@ -417,20 +286,15 @@ export default function ImageUploadModal({
     getImageUploadConfig().then(setImageUploadConfig).catch(() => {
       // 配置加载失败时仍使用默认阈值，避免影响上传。
     });
-
-    getGeoLocations()
-      .then(setLocations)
-      .catch((error) => {
-        console.error('加载地理位置失败:', error);
-        toast.error('加载地理位置失败');
-      });
   }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
 
+    metadataVersion.current++;
     if (initialData) {
       const initialLocationId = initialData.locationId || initialData.location || initialData.locationDetail?.id || '';
+      setGps(undefined);
       setFile(null);
       setPreview(initialData.imageUrl || '');
       setTitle(initialData.title || '');
@@ -476,7 +340,7 @@ export default function ImageUploadModal({
     return () => document.removeEventListener('mousedown', closeOnOutside);
   }, [isTagMenuOpen]);
 
-  const applySelectedFile = (selectedFile: File, readMetadata = true) => {
+  const applySelectedFile = (selectedFile: File, source: File) => {
     setFile(selectedFile);
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -487,7 +351,7 @@ export default function ImageUploadModal({
     if (!title.trim()) {
       setTitle(selectedFile.name.replace(/\.[^/.]+$/, ''));
     }
-    if (readMetadata) applyPhotoMetadata(selectedFile);
+    void applyPhotoMetadata(source);
   };
 
   const selectFile = async (selectedFile?: File) => {
@@ -496,9 +360,6 @@ export default function ImageUploadModal({
       toast.error('请选择图片文件');
       return;
     }
-
-    // 先从原始 JPEG 读取信息，缩放后的浏览器输出不保证保留 EXIF。
-    void applyPhotoMetadata(selectedFile);
 
     try {
       const { width, height } = await getImageDimensions(selectedFile);
@@ -512,7 +373,7 @@ export default function ImageUploadModal({
       return;
     }
 
-    applySelectedFile(selectedFile, false);
+    applySelectedFile(selectedFile, selectedFile);
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -620,7 +481,7 @@ export default function ImageUploadModal({
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-6 space-y-5">
+        <div className="min-h-0 flex-1 overflow-y-auto scrollbar-hide p-6 space-y-5">
           <div
             onDrop={handleDrop}
             onDragOver={(e) => e.preventDefault()}
@@ -824,38 +685,13 @@ export default function ImageUploadModal({
               )}
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-sm font-semibold text-slate-700">拍摄地点</label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <SettingsSelect
-                  value={country}
-                  options={countryOptions}
-                  onChange={(value) => {
-                    setCountry(value);
-                    setCity('');
-                    setLocationId('');
-                  }}
-                  placeholder="选择国家"
-                  emptyMessage="请先在系统设置中添加地点"
-                  buttonClassName="min-h-10 text-sm"
-                  menuClassName="min-w-56"
-                />
-                <SettingsSelect
-                  value={locationId}
-                  options={cityOptions}
-                  onChange={(value) => {
-                    const location = locations.find(item => item.id === value);
-                    setLocationId(value);
-                    setCity(location?.city || '');
-                    setCountry(location?.country || country);
-                  }}
-                  placeholder="选择城市"
-                  emptyMessage={country ? '该国家暂无城市' : '请先选择国家'}
-                  buttonClassName="min-h-10 text-sm"
-                  menuClassName="min-w-64"
-                />
-              </div>
-            </div>
+            <CityPicker onPending={setCityPending} points={gps ? [gps] : []} preserve={Boolean(initialData?.country || initialData?.city || initialData?.locationId || initialData?.location || initialData?.locationDetail)}
+              value={locationId} country={country} city={city}
+              onChange={(location, countryOnly) => {
+                setLocationId(location?.id || '');
+                setCountry(location?.country || countryOnly || '');
+                setCity(location?.city || '');
+              }} />
           </div>
 
           <div className="space-y-1.5">
@@ -998,7 +834,7 @@ export default function ImageUploadModal({
           </button>
           <button
             onClick={handleSubmit}
-            disabled={isUploading || (!file && !isEditing) || !title.trim()}
+            disabled={isUploading || cityPending || (!file && !isEditing) || !title.trim()}
             className="px-4 py-2 text-sm font-medium text-white bg-orange-500 hover:bg-orange-600 active:bg-orange-700 rounded-lg transition-colors shadow-sm disabled:opacity-70 disabled:cursor-not-allowed flex items-center gap-2"
           >
             {isUploading ? (
@@ -1015,7 +851,7 @@ export default function ImageUploadModal({
         onCancel={() => setPendingResizeFile(null)}
         onComplete={(processedFile) => {
           setPendingResizeFile(null);
-          applySelectedFile(processedFile, false);
+          applySelectedFile(processedFile, pendingResizeFile || processedFile);
         }}
       />
     </div>

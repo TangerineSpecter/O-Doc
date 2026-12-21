@@ -1,5 +1,8 @@
-import type {Image, GroupPhotoPayload} from '../../api/image';
+import {cityRoute, cityById, resetCities} from './cities';
+import type {Image, GroupPhotoPayload, ImageIndexSummary} from '../../api/image';
 import type {ResourceUploadResponse} from '../../types/api/resources';
+
+import type {Anthology} from '../../types/api/anthology';
 
 export const localImageCollectionId = 'local-photo-collection';
 export const localImageSecondaryCollectionId = 'local-photo-secondary';
@@ -21,6 +24,7 @@ export function resetImageGalleryMock() {
     images = initial.map(image => ({...image}));
     sequence = 1;
     uploads.clear();
+    resetCities();
 }
 
 const failure = (status: number, code: number, data: string) =>
@@ -28,10 +32,19 @@ const failure = (status: number, code: number, data: string) =>
 const record = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
 
-export async function resolveImageGalleryRoute(request: Request, empty: boolean): Promise<unknown> {
+export async function resolveImageGalleryRoute(request: Request, empty: boolean, member = false): Promise<unknown> {
     const path = new URL(request.url).pathname;
-    if (path === '/api/settings/locations/' && request.method === 'GET') {
-        return empty ? [] : [{id: 'local-shanghai', country: '中国', city: '上海', latitude: '31.230400', longitude: '121.473700'}];
+    if (path.startsWith('/api/settings/locations/')) return cityRoute(request, empty, images, member);
+    const collection = path.split('/').pop() || '';
+    if (request.method === 'GET' && localImageCollections.has(collection)) {
+        const count = empty ? 0 : images.filter(image => image.collId === collection).length;
+        if (path === '/api/anthology/detail/' + collection) return {
+            collId: collection, title: '旅行相册', count, iconId: 'image', isTop: false, description: '本地图片文集',
+            articles: [], permission: 'public', sort: 0, type: 'image', canManage: true,
+        } satisfies Anthology;
+        if (path === '/api/article/image/index-status/' + collection) return {
+            total: count, indexed: 0, statuses: {}, job: null, canManage: false,
+        } satisfies ImageIndexSummary;
     }
     const list = path.match(/^\/api\/article\/image\/list\/([^/]+)$/);
     if (list && request.method === 'GET' && localImageCollections.has(decodeURIComponent(list[1]))) {
@@ -74,9 +87,8 @@ export async function resolveImageGalleryRoute(request: Request, empty: boolean)
         const focalLength = String(body.focalLength ?? body.focal_length ?? previous?.focalLength ?? '').trim();
         if (!title || !imageUrl || (focalLength && !/^\d+$/.test(focalLength))) return failure(200, 400, '照片数据无效');
         const locationId = body.locationId ?? body.location_id;
-        if (locationId && locationId !== 'local-shanghai') return failure(200, 400, '拍摄地点不存在');
-        const locationDetail = locationId === 'local-shanghai'
-            ? {id: 'local-shanghai', country: '中国', city: '上海', latitude: '31.230400', longitude: '121.473700'} : null;
+        if (locationId && !cityById(locationId)) return failure(200, 400, '拍摄地点不存在');
+        const locationDetail = cityById(locationId);
         const shootingTime = String(body.shootingTime ?? body.shooting_time ?? previous?.shootingTime ?? '');
         const tags = String(body.tags ?? previous?.tagsList?.join(', ') ?? '');
         const moving = Boolean(previous && previous.collId !== collId);
@@ -86,7 +98,7 @@ export async function resolveImageGalleryRoute(request: Request, empty: boolean)
             country: locationDetail?.country || String(body.country ?? previous?.country ?? ''),
             city: locationDetail?.city || String(body.city ?? previous?.city ?? ''),
             placeName: String(body.placeName ?? body.place_name ?? previous?.placeName ?? ''),
-            ...(locationId !== undefined ? {location: String(locationId || ''), locationDetail} : {}),
+            ...(locationId !== undefined ? {location: String(locationId || ''), locationDetail, latitude: locationDetail?.latitude, longitude: locationDetail?.longitude} : {}),
             shootingTime, shootingTimeStr: shootingTime ? shootingTime.slice(0, 10) : undefined,
             tagsList: tags.split(/[,，、;；\n]/).map(tag => tag.trim()).filter(Boolean),
             author: previous?.author || 'local-user', authorNickname: previous?.authorNickname || '本地演示',
@@ -157,9 +169,8 @@ export async function resolveImageGalleryRoute(request: Request, empty: boolean)
             || (groupIndex !== undefined && (!Number.isInteger(Number(groupIndex)) || Number(groupIndex) < 0));
     })) return failure(200, 400, '照片焦段或顺序无效');
     const locationId = body.locationId ?? body.location_id;
-    if (locationId && locationId !== 'local-shanghai') return failure(200, 400, '拍摄地点不存在');
-    const locationDetail = locationId === 'local-shanghai'
-        ? {id: 'local-shanghai', country: '中国', city: '上海', latitude: '31.230400', longitude: '121.473700'} : null;
+    if (locationId && !cityById(locationId)) return failure(200, 400, '拍摄地点不存在');
+    const locationDetail = cityById(locationId);
     const previousGroups = create ? new Set(existing.map(image => image.photoGroupId).filter(Boolean)) : new Set<string>();
     const updated = photos.map((photo, index): Image => {
         const id = String(photo.imageId || photo.image_id || '');
@@ -176,7 +187,7 @@ export async function resolveImageGalleryRoute(request: Request, empty: boolean)
             country: locationDetail?.country || String(body.country ?? previous?.country ?? ''),
             city: locationDetail?.city || String(body.city ?? previous?.city ?? ''),
             placeName: String(body.placeName ?? body.place_name ?? previous?.placeName ?? ''),
-            ...(locationId !== undefined ? {location: String(locationId || ''), locationDetail} : {}),
+            ...(locationId !== undefined ? {location: String(locationId || ''), locationDetail, latitude: locationDetail?.latitude, longitude: locationDetail?.longitude} : {}),
             tagsList: tags.split(/[,，、;；\n]/).map(tag => tag.trim()).filter(Boolean),
             author: previous?.author || 'local-user', authorNickname: previous?.authorNickname || '本地演示',
             createdAt: previous?.createdAt || now, updatedAt: now, isValid: true,

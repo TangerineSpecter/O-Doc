@@ -205,11 +205,6 @@ export default function SettingsPage() {
                 return;
             }
 
-            if (activeTab === 'location') {
-                toast.info('地理位置会在添加或编辑时自动保存');
-                return;
-            }
-
             if ((activeTab === 'about' || activeTab === 'logs' || activeTab === 'performance')) {
                 toast.info(activeTab === 'about' ? '关于页面无需保存' : '该页面无需保存');
                 return;
@@ -307,7 +302,7 @@ export default function SettingsPage() {
                         管理 AI 模型接入、数据同步及系统偏好。
                     </p>
                 </div>
-                <button
+                {activeTab !== 'location' && <button
                     onClick={handleSaveChanges}
                     disabled={isSaving || headerSaving || (activeTab === 'about' || activeTab === 'logs' || activeTab === 'performance')}
                     className="flex items-center gap-2 px-3.5 sm:px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs sm:text-sm font-medium transition-colors shadow-sm disabled:opacity-70 whitespace-nowrap shrink-0 active:scale-95"
@@ -318,7 +313,7 @@ export default function SettingsPage() {
                         <Save className="w-4 h-4 shrink-0" />
                     )}
                     <span>{(activeTab === 'about' || activeTab === 'logs' || activeTab === 'performance') ? '无需保存' : '保存更改'}</span>
-                </button>
+                </button>}
             </div>
 
             {/* 移动端专属：极简轻量下划线滑动导航栏 */}

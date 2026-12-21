@@ -576,6 +576,15 @@ class ImageSerializer(serializers.ModelSerializer):
             return obj.shooting_time.strftime('%Y-%m-%d')
         return None
 
+    def to_representation(self, instance):
+        # 旧照片和跨设备合并的副本可能保留改名前的名称，始终优先使用关联城市。
+        result = super().to_representation(instance)
+        if instance.location_id:
+            result.update(country=instance.location.country, city=instance.location.city,
+                          latitude=self.fields['latitude'].to_representation(instance.location.latitude),
+                          longitude=self.fields['longitude'].to_representation(instance.location.longitude))
+        return result
+
     def get_location_detail(self, obj):
         if not obj.location:
             return None

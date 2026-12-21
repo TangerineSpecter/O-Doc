@@ -41,7 +41,7 @@ const parseImageTags = (image: Image) => {
 const getImageCityKey = (image: Image) => {
   const country = image.country?.trim();
   const city = image.city?.trim();
-  return country && city ? `${country}__${city}` : '';
+  return image.locationDetail?.id || image.location || image.locationId || (country && city ? `${country}__${city}` : '');
 };
 
 const getImageShootingDateKey = (image: Image) => {
@@ -285,7 +285,7 @@ export default function ImageAnthologyPage({ onNavigate, collId, title, openImag
       if (!country || !city) return;
       if (selectedFocalCountry !== 'all' && country !== selectedFocalCountry) return;
 
-      const key = `${country}__${city}`;
+      const key = getImageCityKey(image);
       const current = counts.get(key);
       counts.set(key, {
         label: selectedFocalCountry === 'all' ? `${country} · ${city}` : city,
@@ -597,14 +597,14 @@ export default function ImageAnthologyPage({ onNavigate, collId, title, openImag
     }>();
 
     images.forEach((image) => {
-      const latitude = Number(image.latitude);
-      const longitude = Number(image.longitude);
-      const country = image.country?.trim();
-      const city = image.city?.trim();
+      const latitude = Number(image.locationDetail?.latitude ?? image.latitude ?? NaN);
+      const longitude = Number(image.locationDetail?.longitude ?? image.longitude ?? NaN);
+      const country = (image.locationDetail?.country ?? image.country)?.trim();
+      const city = (image.locationDetail?.city ?? image.city)?.trim();
 
       if (!country || !city || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
 
-      const key = `${country}__${city}`;
+      const key = getImageCityKey(image);
       const current = locationMap.get(key);
       if (current) {
         current.count += 1;

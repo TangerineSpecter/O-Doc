@@ -4,7 +4,7 @@ from decimal import Decimal
 from django.db import transaction
 
 from rest_framework import serializers
-from .models import Agent, AgentActivity, AgentLongTermMemory, AgentRunRecord, AgentTask, AIProvider, AIModel, MCPServer, Skill, GeoLocation
+from .models import Agent, AgentActivity, AgentLongTermMemory, AgentRunRecord, AgentTask, AIProvider, AIModel, MCPServer, Skill, GeoLocation, GeoBinding
 from .agent_world.scope_validation import PostScopeValidation
 from .agent_world.farm_gate import guarded as farm_guarded
 
@@ -1103,10 +1103,19 @@ class AgentActivitySerializer(serializers.ModelSerializer):
         }
 
 
+class BindingSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = GeoBinding
+        fields = ['geoname_id', 'country_code', 'geoname_name', 'original_name', 'admin_name']
+
+
 class GeoLocationSerializer(serializers.ModelSerializer):
+    bindings = BindingSerializer(many=True, read_only=True)
+    photo_count = serializers.IntegerField(read_only=True, default=0)
+
     class Meta:
         model = GeoLocation
-        fields = ['id', 'country', 'city', 'latitude', 'longitude', 'created_at', 'updated_at']
+        fields = ['id', 'country', 'city', 'latitude', 'longitude', 'bindings', 'photo_count', 'created_at', 'updated_at']
         read_only_fields = ['id', 'created_at', 'updated_at']
 
     def validate_country(self, value):

@@ -1071,3 +1071,17 @@ from .agent_world.combat.party_models import AdventureParty, AdventureMember, Ad
 from .agent_world.combat.analytics_models import CombatPartyCoverage, CombatPartyDay, CombatPartySettlement, CombatSoloSettlement  # noqa: E402,F401
 from .agent_world.combat.reservation_models import AdventurePlanningDay, AdventureReservation  # noqa: E402,F401
 from .agent_world.analytics.models import ResidentAnalyticsDay, ResidentAnalyticsWork  # noqa: E402,F401
+
+
+class GeoBinding(models.Model):
+    """每个 GeoNames 地点只指向一个本地城市，允许多个城区归入同一城市。"""
+    geoname_id = models.PositiveBigIntegerField(primary_key=True)
+    location = models.ForeignKey(GeoLocation, related_name='bindings', on_delete=models.CASCADE)
+    country_code = models.CharField(max_length=2)
+    geoname_name = models.CharField(max_length=200)
+    original_name = models.CharField(max_length=300, blank=True)
+    admin_name = models.CharField(max_length=300, blank=True)
+
+    class Meta:
+        db_table = 'sys_geo_binding'
+        ordering = ['geoname_id']
