@@ -582,7 +582,7 @@ export default function ImageUploadModal({
 
           <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-4">
             <div className="space-y-1.5">
-              <label className="text-sm font-semibold text-slate-700">
+              <label className="flex min-h-5 items-center text-sm font-semibold text-slate-700">
                 拍摄日期
               </label>
               <button
@@ -590,7 +590,7 @@ export default function ImageUploadModal({
                 type="button"
                 disabled={isUploading}
                 onClick={toggleDatePicker}
-                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-sm flex items-center justify-between gap-2 disabled:opacity-60"
+                className="flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm shadow-sm transition-all focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 disabled:opacity-60"
               >
                 <span className={shootingTime ? 'text-slate-800' : 'text-slate-400'}>
                   {shootingTime ? formatDateLabel(shootingTime) : '选择拍摄日期'}
