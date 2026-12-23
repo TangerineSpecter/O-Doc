@@ -10,6 +10,7 @@ TCR_PLATFORM="${TCR_PLATFORM:-linux/amd64}"
 TCR_EXTRA_TAGS="${TCR_EXTRA_TAGS:-}"
 TCR_BUILD_VERSION="${TCR_BUILD_VERSION:-unknown}"
 TCR_BUILD_COMMIT="${TCR_BUILD_COMMIT:-unknown}"
+TCR_APT_MIRROR="${TCR_APT_MIRROR:-mirrors.tencent.com}"
 
 if [ -f "$LOCAL_ENV_FILE" ]; then
     set -a
@@ -88,6 +89,7 @@ docker buildx build \
     --platform "$TCR_PLATFORM" \
     --build-arg "ODOC_BUILD_VERSION=$TCR_BUILD_VERSION" \
     --build-arg "ODOC_BUILD_COMMIT=$TCR_BUILD_COMMIT" \
+    --build-arg "APT_MIRROR=$TCR_APT_MIRROR" \
     "${build_tags[@]}" --iidfile "$image_id_file" \
     --load "$PROJECT_ROOT"
 

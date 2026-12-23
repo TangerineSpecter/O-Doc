@@ -17,7 +17,18 @@ ENV DJANGO_DEBUG=false
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 && rm -rf /var/lib/apt/lists/*
+ARG APT_MIRROR=deb.debian.org
+RUN apt_mirror="${APT_MIRROR#http://}"; apt_mirror="${apt_mirror#https://}"; apt_mirror="${apt_mirror%/}"; \
+    if [ -n "$apt_mirror" ] && [ "$apt_mirror" != "deb.debian.org" ]; then \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+            if [ -f "$f" ]; then \
+                sed -i "s|deb\.debian\.org|${apt_mirror}|g; s|security\.debian\.org|${apt_mirror}|g" "$f"; \
+            fi; \
+        done; \
+    fi \
+    && apt-get update -o Acquire::Retries=3 \
+    && apt-get install -y --no-install-recommends -o Acquire::Retries=3 ffmpeg libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt

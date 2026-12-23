@@ -16,7 +16,7 @@ spec.loader.exec_module(notify)
 
 
 class PublishTests(unittest.TestCase):
-    def run_script(self, fail_build=False, fail_notification=False, fail_push=False, wrong_image=False, no_extra=False):
+    def run_script(self, fail_build=False, fail_notification=False, fail_push=False, wrong_image=False, no_extra=False, extra_env=None):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             log = directory / "calls"
@@ -41,6 +41,9 @@ class PublishTests(unittest.TestCase):
                    "INSPECT_ID": "sha256:oldimage" if wrong_image else "sha256:testimage",
                    "FAIL_BUILD": str(int(fail_build)), "FAIL_NOTIFICATION": str(int(fail_notification)),
                    "FAIL_PUSH": str(int(fail_push))}
+            env.pop("TCR_APT_MIRROR", None)
+            if extra_env:
+                env.update(extra_env)
             (directory / "scripts").mkdir()
             script = directory / "scripts/push-tcr.sh"
             script.write_text((ROOT / "scripts/push-tcr.sh").read_text())
@@ -76,6 +79,19 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([call for call in calls if call.startswith("docker push")],
                          ["docker push example.com/o-doc:latest"])
+
+    def test_apt_mirror_defaults_and_can_be_overridden(self):
+        result, calls = self.run_script(no_extra=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--build-arg APT_MIRROR=mirrors.tencent.com", calls[0])
+
+        result, calls = self.run_script(no_extra=True, extra_env={"TCR_APT_MIRROR": "mirrors.aliyun.com"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--build-arg APT_MIRROR=mirrors.aliyun.com", calls[0])
+
+        result, calls = self.run_script(no_extra=True, extra_env={"TCR_APT_MIRROR": ""})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--build-arg APT_MIRROR=mirrors.tencent.com", calls[0])
 
     def test_failed_push_is_reported_after_local_ready(self):
         result, calls = self.run_script(fail_push=True)
