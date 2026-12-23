@@ -788,7 +788,7 @@ export default function MemosPage() {
                 />
             )}
 
-            <main className="mx-auto max-w-7xl">
+            <main className="app-container">
                 <section className="mb-4 sm:mb-5 rounded-xl border border-slate-100 bg-white p-3.5 sm:p-5 shadow-sm">
                     <div className="flex flex-col gap-3 sm:gap-4 lg:flex-row lg:items-center lg:justify-between">
                         <div>

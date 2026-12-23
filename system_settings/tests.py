@@ -1160,6 +1160,63 @@ class SyncManagerTests(TestCase):
             with self.assertRaisesRegex(SyncError, '战斗快照版本过新'):
                 manager.sync_v2(source='scheduler')
 
+    def test_sync_v2_three_way_merge_preserves_local_world_runner_switch(self):
+        from system_settings.models import WorldActionRuntime
+
+        client = MemoryStorageClient()
+        manager = SyncManager(client, '/backup')
+        Memo.objects.create(memo_id='world-runner-merge', content='initial', user_id='owner')
+        expires = timezone.now() + timedelta(minutes=10)
+        WorldActionRuntime.objects.update_or_create(
+            pk='world',
+            defaults={'enabled': True, 'token': 'world-tok', 'until': expires},
+        )
+        WorldActionRuntime.objects.update_or_create(
+            pk='social-img:demo',
+            defaults={'enabled': True, 'token': 'social-tok', 'until': expires},
+        )
+        WorldActionRuntime.objects.update_or_create(
+            pk='life-planner',
+            defaults={'enabled': True, 'token': 'life-tok', 'until': expires},
+        )
+
+        snapshot, _, _ = manager.sync_v2(manual_upload=True)
+
+        # 模拟死机后未写入 last_synced_snapshot_id，下次自动同步回退到三方合并。
+        merged, _, _ = manager.sync_v2(source='scheduler')
+        world = WorldActionRuntime.objects.get(pk='world')
+        self.assertTrue(world.enabled)
+        self.assertEqual(world.token, '')
+        self.assertIsNone(world.until)
+        for pk in ('social-img:demo', 'life-planner'):
+            row = WorldActionRuntime.objects.get(pk=pk)
+            self.assertFalse(row.enabled)
+            self.assertEqual(row.token, '')
+            self.assertIsNone(row.until)
+
+        # 未开启的设备在常规三方合并后仍保持关闭。
+        WorldActionRuntime.objects.filter(pk='world').update(enabled=False, token='', until=None)
+        manager.sync_v2(source='scheduler')
+        self.assertFalse(WorldActionRuntime.objects.get(pk='world').enabled)
+
+        # 整库覆盖下载、历史快照恢复与本地 ZIP 导入仍须强制关闭本机自动运行。
+        WorldActionRuntime.objects.filter(pk='world').update(enabled=True, token='world-tok', until=expires)
+        manager.force_download_v2()
+        self.assertFalse(WorldActionRuntime.objects.get(pk='world').enabled)
+
+        WorldActionRuntime.objects.filter(pk='world').update(enabled=True, token='world-tok', until=expires)
+        manager.restore_v2_snapshot(merged['meta']['snapshot_id'])
+        self.assertFalse(WorldActionRuntime.objects.get(pk='world').enabled)
+
+        WorldActionRuntime.objects.filter(pk='world').update(enabled=True, token='world-tok', until=expires)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            zip_path = os.path.join(temp_dir, 'backup.zip')
+            with zipfile.ZipFile(zip_path, 'w') as archive:
+                archive.writestr('data_index.json', json.dumps(snapshot['data'], ensure_ascii=False))
+                archive.writestr('snapshot_meta.json', json.dumps(snapshot['meta'], ensure_ascii=False))
+            manager.import_local_backup_zip(zip_path)
+        self.assertFalse(WorldActionRuntime.objects.get(pk='world').enabled)
+
     def test_force_overwrite_ignores_older_travel_catalog_hash_mismatch(self):
         client = MemoryStorageClient()
         manager = SyncManager(client, '/backup')

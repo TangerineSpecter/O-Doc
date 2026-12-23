@@ -770,7 +770,7 @@ export default function ImageAnthologyPage({ onNavigate, collId, title, openImag
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-orange-50">
       <div className="sticky top-0 z-40 bg-white/80 backdrop-blur-md border-b border-slate-200/60 shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 py-2.5 sm:px-6 sm:py-4">
+        <div className="app-container px-4 py-2.5 sm:px-6 sm:py-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-4">
               <button
@@ -814,7 +814,7 @@ export default function ImageAnthologyPage({ onNavigate, collId, title, openImag
         </div>
       </div>
 
-      <div className="mx-auto max-w-[1480px] px-3.5 py-4 sm:px-5 sm:py-6 lg:px-6">
+      <div className="mx-auto max-w-[1480px] min-[1800px]:max-w-[1560px] min-[2200px]:max-w-[1840px] min-[2800px]:max-w-[2080px] px-3.5 py-4 sm:px-5 sm:py-6 lg:px-6">
         {images.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 px-6">
             <div className="w-16 h-16 rounded-xl bg-slate-100 flex items-center justify-center mb-4">

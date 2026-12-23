@@ -101,13 +101,15 @@ className="text-orange-600 font-medium"
 
 ### 4.1 页面容器
 
-主内容区使用统一宽度：
+工作台 / 总览页主内容区与顶部导航栏统一使用 `.app-container`（定义于 `frontend_react/src/index.css`），在 16 寸及以下屏幕保持 `1280px`（等效 `max-w-7xl`），在 27 寸 / 4K 等大屏下阶梯放宽（`>= 1800px` 为 `1560px`，`>= 2200px` 为 `1840px`，`>= 2800px` 为 `2080px`），同时为右侧悬浮工具保留安全留白：
 
 ```tsx
-<main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+<main className="app-container px-4 sm:px-6 lg:px-8 py-6">
   ...
 </main>
 ```
+
+文章阅读页、编辑器、登录页、系统设置、回收站等偏阅读 / 表单场景继续维持较窄行宽（如 `max-w-4xl` / `max-w-5xl` / `max-w-6xl` / `max-w-md`），避免单行文字过长影响阅读。
 
 页面背景默认：
 
@@ -131,10 +133,10 @@ className="sticky top-0 z-40 bg-white/80 backdrop-blur-md border-b border-slate-
 
 ### 4.3 网格
 
-文集类卡片网格：
+文集类卡片网格（大屏自适应扩展为 4~5 列）：
 
 ```tsx
-className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"
+className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 min-[1800px]:grid-cols-4 min-[2800px]:grid-cols-5 gap-4"
 ```
 
 图片瀑布流或资源卡片可使用更灵活网格，但卡片间距建议保持 `gap-4` / `gap-5`。
@@ -476,8 +478,10 @@ className="bg-red-50 border border-red-100 text-[10px] font-bold text-red-600 ro
 
 ## 10. 响应式规范
 
+- 页面容器：工作台/总览页统一 `.app-container`（`< 1800px` 为 `1280px`，`>= 1800px` 为 `1560px`，`>= 2200px` 为 `1840px`，`>= 2800px` 为 `2080px`）
 - 页面横向 padding：`px-4 sm:px-6 lg:px-8`
-- 主网格：`grid-cols-1 md:grid-cols-2 xl:grid-cols-3`
+- 主网格：`grid-cols-1 md:grid-cols-2 xl:grid-cols-3 min-[1800px]:grid-cols-4 min-[2800px]:grid-cols-5`
+- 横向单行操作栏：使用 `useHorizontalWheelScroll` 支持普通鼠标滚轮横向滚动，并保持 `scrollbar-hide`；溢出时仅在可滚动方向显示渐隐遮罩与轻量箭头提示
 - 操作栏：移动端允许 `flex-col`，桌面端用 `sm:flex-row`
 - 桌面搜索框可隐藏移动端：`hidden md:flex`
 - 移动端使用图标按钮替代完整搜索框：`md:hidden`

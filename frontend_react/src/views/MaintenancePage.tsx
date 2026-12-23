@@ -181,7 +181,7 @@ export default function MaintenancePage() {
 
     return (
         <main className="min-h-[calc(100vh-4rem)] bg-[radial-gradient(circle_at_12%_0%,#fff1dd,transparent_28%),radial-gradient(circle_at_88%_12%,#ecfccb,transparent_24%)] px-3.5 py-4 sm:px-6 sm:py-7 lg:px-8">
-            <div className="mx-auto max-w-7xl">
+            <div className="app-container">
                 <button type="button" onClick={() => navigate('/')} className="mb-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 transition hover:text-orange-600 sm:mb-5"><ArrowLeft className="h-3.5 w-3.5"/>返回首页</button>
 
                 <header className="relative overflow-hidden rounded-2xl bg-slate-950 p-4 text-white shadow-xl shadow-slate-300 sm:rounded-[1.75rem] sm:px-8 sm:py-7 sm:shadow-2xl">

@@ -79,7 +79,7 @@ export default function HomePage({ onNavigate }: HomePageProps) {
         if (scrollTop + window.innerHeight >= document.documentElement.scrollHeight - 100) {
             setIsLoadingMore(true);
             setTimeout(() => {
-                setVisibleCount(prev => prev + 6);
+                setVisibleCount(prev => prev + 12);
                 setIsLoadingMore(false);
             }, 800);
         }
@@ -89,6 +89,27 @@ export default function HomePage({ onNavigate }: HomePageProps) {
         window.addEventListener('scroll', handleScroll);
         return () => window.removeEventListener('scroll', handleScroll);
     }, [handleScroll]);
+
+    // 高分屏自动补满：4~5 列布局下初始 12 张卡片可能未撑出滚动条
+    React.useEffect(() => {
+        if (loading || isLoadingMore || !hasMore) return;
+        let frame = 0;
+        const scheduleFill = () => {
+            if (frame) cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(() => {
+                frame = 0;
+                if (document.documentElement.scrollHeight <= window.innerHeight + 100) {
+                    setVisibleCount(prev => prev + 12);
+                }
+            });
+        };
+        scheduleFill();
+        window.addEventListener('resize', scheduleFill);
+        return () => {
+            if (frame) cancelAnimationFrame(frame);
+            window.removeEventListener('resize', scheduleFill);
+        };
+    }, [loading, isLoadingMore, hasMore, visibleCount]);
 
     // --- UI 交互 ---
     const handleModalSubmit = async (data: AnthologyFormData) => {
@@ -152,7 +173,7 @@ export default function HomePage({ onNavigate }: HomePageProps) {
                 />
             )}
 
-            <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+            <main className="app-container px-4 py-6 sm:px-6 lg:px-8">
                 {isAuthenticated && <HomeStatusBar onNavigate={onNavigate} />}
                 <div className="min-w-0">
                         {/* 过滤和排序 */}
@@ -310,7 +331,7 @@ export default function HomePage({ onNavigate }: HomePageProps) {
                     onDragEnd={handleDragEnd}
                 >
                     <SortableContext items={visibleCollections.map(c => c.collId)} strategy={rectSortingStrategy}>
-                        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pb-20">
+                        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 min-[1800px]:grid-cols-4 min-[2800px]:grid-cols-5 gap-4 pb-20">
                             {visibleCollections.map((item) => (
                                 <SortableCollectionCard
                                     key={item.collId}
@@ -357,7 +378,13 @@ export default function HomePage({ onNavigate }: HomePageProps) {
                                 className="w-3 h-3 border-2 border-orange-500 border-t-transparent rounded-full animate-spin"></div>
                             <span>正在加载更多...</span></div>
                     ) : hasMore ? (
-                        <span className="text-xs text-slate-300">向下滚动加载更多</span>
+                        <button
+                            type="button"
+                            onClick={() => setVisibleCount(prev => prev + 12)}
+                            className="text-xs text-slate-400 hover:text-orange-500 transition-colors cursor-pointer"
+                        >
+                            向下滚动加载更多
+                        </button>
                     ) : visibleCollections.length > 0 ? (
                         <div className="text-xs text-slate-400 font-medium bg-slate-100/50 px-4 py-1.5 rounded-full">—
                             已经到底了，暂无更多内容 —</div>

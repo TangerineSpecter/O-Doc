@@ -290,7 +290,7 @@ export default function StatisticsPage() {
 
     return (
         <div
-            className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-8">
+            className="app-container px-3.5 sm:px-6 lg:px-8 py-4 sm:py-8">
 
             {/* Header */}
             <div className="flex items-center justify-between gap-3 mb-5 sm:mb-8">

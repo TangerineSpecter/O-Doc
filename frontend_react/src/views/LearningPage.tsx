@@ -31,7 +31,7 @@ export default function LearningPage() {
         generateKey.current = null;
         if (result.request) open(result.request.targetId);
     });
-    return <main className="mx-auto max-w-7xl space-y-5 p-4 text-slate-800 sm:p-6">
+    return <main className="app-container space-y-5 p-4 text-slate-800 sm:p-6">
         <header className="flex flex-wrap items-center justify-between gap-3"><div className="flex min-w-0 items-center gap-3"><button aria-label="返回" onClick={() => {void (async () => {try {await flush.current?.(); navigate(exerciseId ? `/learning/${collId}` : '/');} catch { /* Exercise panel presents the save conflict. */ }})();}} className="rounded-xl border border-slate-200 bg-white p-2"><ArrowLeft size={18}/></button><div className="rounded-2xl bg-orange-100 p-3 text-orange-600"><GraduationCap size={24}/></div><div><p className="text-xs text-orange-600">学习文集 · 仅本人可见</p><h1 className="mt-1 text-xl font-bold">{course?.title || '我的学习'}</h1></div></div><button disabled={!course || busy} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm" onClick={() => setSettings(true)}><Settings2 size={16}/>学习设置</button></header>
         {error && <div role="alert" className="rounded-xl bg-red-50 p-4 text-sm text-red-600">{error}<button className="ml-3 underline" onClick={() => void refresh()}>重新加载</button></div>}
         {!course && !error && <p className="p-8 text-center text-sm text-slate-400">正在打开学习文集…</p>}

@@ -694,7 +694,7 @@ export default function ResourcesPage() {
 
             {/* Main Content */}
             <div
-                className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 animate-in fade-in duration-200 pb-24 relative">
+                className="app-container px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 animate-in fade-in duration-200 pb-24 relative">
 
                 {/* Header */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 mb-4 sm:mb-6">
@@ -864,7 +864,7 @@ export default function ResourcesPage() {
                     </div>
                 ) : visibleData.length > 0 ? (
                     <div ref={gridContainerRef}
-                         className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5 sm:gap-3 animate-in fade-in duration-200">
+                         className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 min-[1800px]:grid-cols-7 min-[2200px]:grid-cols-8 gap-2.5 sm:gap-3 animate-in fade-in duration-200">
                         {visibleData.map((file) => {
                             const isSelected = selectedIds.has(file.id);
                             return (

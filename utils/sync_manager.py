@@ -103,12 +103,13 @@ class SyncManager:
     @novel_sync_guard
     @learning_sync_guard
     @quant_sync_guard
-    def apply_snapshot_data(self, data_list, remote_meta=None, *, full_overwrite=False, should_abort=None, integrity='strict'):
+    def apply_snapshot_data(self, data_list, remote_meta=None, *, full_overwrite=False, should_abort=None, integrity='strict', preserve_world_runner=False):
         require_sync_unprotected()
         self._integrity_warnings = []
         return self.restorer.apply_snapshot_data(
             data_list, remote_meta, full_overwrite=full_overwrite,
             should_abort=should_abort, integrity=integrity,
+            preserve_world_runner=preserve_world_runner,
         )
 
     @farm_sync_guard
@@ -1317,7 +1318,7 @@ class SyncManager:
                         'resident_analytics_version': ARCHIVE_VERSION,
                         **(travel_sync.metadata(merged_revisions) if travel_sync.enabled() or
                            (remote.get('meta') or {}).get(travel_sync.META_KEY) else {}),
-                    }, full_overwrite=True, integrity='repair' if relax_integrity else 'strict')
+                    }, full_overwrite=True, integrity='repair' if relax_integrity else 'strict', preserve_world_runner=True)
                 self._apply_v2_revisions(merged_revisions)
                 # A three-way merge can combine independently retained histories.
                 # Pruning after revision import records tombstones for every device.

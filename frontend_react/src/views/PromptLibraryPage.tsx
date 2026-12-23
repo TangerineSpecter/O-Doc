@@ -93,7 +93,7 @@ export default function PromptLibraryPage() {
   const restoreUsage = async (id: string) => { await restorePromptUsage(id); toast.success('效果记录已恢复'); setTrash(await getPromptTrash()); await refresh(); };
   const purgeTemplate = async (id: string) => { if (!window.confirm('彻底删除模板及其已删除效果记录？仅未被其他内容使用的提示词图片会一并清理。')) return; await purgePromptTemplate(id); setTrash(await getPromptTrash()); toast.success('已彻底删除'); };
   const purgeUsage = async (id: string) => { if (!window.confirm('彻底删除这条效果记录？未被其他内容使用的提示词图片会一并清理。')) return; await purgePromptUsage(id); setTrash(await getPromptTrash()); toast.success('已彻底删除'); };
-  return <main className="mx-auto min-h-[calc(100vh-64px)] max-w-7xl px-3.5 py-4 sm:px-6 sm:py-6 lg:px-8">
+  return <main className="app-container min-h-[calc(100vh-64px)] px-3.5 py-4 sm:px-6 sm:py-6 lg:px-8">
     <header className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-orange-100 bg-white px-4 py-4 sm:px-7 sm:py-5 shadow-sm">
       <div className="absolute -right-12 -top-16 h-44 w-44 rounded-full bg-orange-100/70 blur-3xl pointer-events-none"/>
       <div className="relative flex flex-col justify-between gap-3 sm:gap-4 lg:flex-row lg:items-end">
@@ -204,7 +204,7 @@ export default function PromptLibraryPage() {
       {loading ? (
         <PageLoading message="正在加载提示词..." minHeight="min-h-[380px]" />
       ) : items.length ? (
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3 animate-in fade-in duration-200">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3 min-[1800px]:grid-cols-4 min-[2800px]:grid-cols-5 animate-in fade-in duration-200">
           {items.map(item => (
             <PromptCard
               key={item.id}

@@ -42,7 +42,7 @@ export default function Navbar({ onNavigate, onOpenSearch, userInfo, onLogout, o
         <nav className={`sticky top-0 z-[90] bg-white/80 backdrop-blur-md border-b border-slate-200 transition-transform duration-300 ease-in-out ${
             shouldHide ? '-translate-y-full sm:translate-y-0 pointer-events-none sm:pointer-events-auto' : 'translate-y-0'
         }`}>
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="app-container px-4 sm:px-6 lg:px-8">
                 <div className="flex justify-between items-center h-16">
 
                     {/* Logo Area */}

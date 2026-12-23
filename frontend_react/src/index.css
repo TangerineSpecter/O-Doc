@@ -2,6 +2,34 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer components {
+  /* 全局工作台/总览页容器：16 寸及以下维持 1280px（max-w-7xl），27 寸/4K 等大屏阶梯放宽 */
+  .app-container {
+    width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+    max-width: 80rem; /* 1280px */
+  }
+
+  @media (min-width: 1800px) {
+    .app-container {
+      max-width: 1560px;
+    }
+  }
+
+  @media (min-width: 2200px) {
+    .app-container {
+      max-width: 1840px;
+    }
+  }
+
+  @media (min-width: 2800px) {
+    .app-container {
+      max-width: 2080px;
+    }
+  }
+}
+
 /* --- 1. 定义自定义字体 --- */
 @font-face {
   font-family: 'MyCustomFont'; /* 给字体起个名字，后面要用 */

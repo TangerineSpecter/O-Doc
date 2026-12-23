@@ -30,7 +30,7 @@ def checkpoint_all():
             row.save(update_fields=['hashes', 'version', 'updated_at'])
 
 
-def reconcile_social():
+def reconcile_social(*, disable_world_runner: bool = True):
     from utils.sync_manager import SyncError
     from system_settings.models import WorldActionRuntime
     owners = set(SocialIntegrity.objects.values_list('pk', flat=True))
@@ -61,8 +61,11 @@ def reconcile_social():
             from prompts.models import ImageGenerationTask
             if not ImageGenerationTask.objects.filter(pk=task_id).exists(): raise SyncError('朋友圈快照缺少生图任务')
     WorldActionRuntime.objects.filter(pk__startswith='social-').update(token='', until=None, enabled=False)
-    # 社交也受全世界本机运行开关约束。
-    WorldActionRuntime.objects.filter(pk='world').update(token='', until=None, enabled=False)
+    # 常规三方合并保留本机既有世界总开关；整库覆盖/恢复仍关闭自动运行。
+    world_updates = {'token': '', 'until': None}
+    if disable_world_runner:
+        world_updates['enabled'] = False
+    WorldActionRuntime.objects.filter(pk='world').update(**world_updates)
     # 先校验原始快照，再由删除墓碑重建投影，避免旧端关系行覆盖撤销结果。
     from .social_relation_replay import rebuild_deleted_relations
     changed = False

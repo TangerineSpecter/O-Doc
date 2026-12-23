@@ -124,7 +124,7 @@ export default function DiaryPage() {
 
     return (
         <div className="diary-ambient-bg min-h-[calc(100dvh-64px)] text-zinc-900 selection:bg-zinc-950 selection:text-white pb-10 sm:pb-16">
-            <main className="mx-auto max-w-7xl px-3.5 py-4 sm:px-6 sm:py-8 lg:px-8">
+            <main className="app-container px-3.5 py-4 sm:px-6 sm:py-8 lg:px-8">
                 {/* 移动端沉浸手账 1 行刊头（高度收敛，让日记卡片首屏直接露头） */}
                 <header className="flex sm:hidden items-center justify-between pb-2.5 pt-1 border-b border-zinc-200/70 mb-3">
                     <div className="flex items-baseline gap-2 min-w-0">

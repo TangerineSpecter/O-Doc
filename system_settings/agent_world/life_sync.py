@@ -42,7 +42,7 @@ def checkpoint_all() -> None:
         LifeIntegrity.objects.filter(pk__in=stale).delete()
 
 
-def reconcile_life() -> None:
+def reconcile_life(*, disable_world_runner: bool = True) -> None:
     from utils.sync_manager import SyncError
     from system_settings.models import Agent, AgentRunRecord, AgentExecutionLease, WorldActionRuntime
     owners=set(LifeIntegrity.objects.values_list('pk',flat=True)) | set(LifeConfig.objects.values_list('pk',flat=True))
@@ -115,6 +115,10 @@ def reconcile_life() -> None:
     for profile in LifeProfile.objects.all():
         actor=Agent.objects.filter(pk=profile.pk).first()
         if actor:check_goals(profile.owner_id,actor)
-    # 同步只关闭生活执行凭证；新设备仍须手动开启世界运行。
+    # 同步清除生活执行凭证；常规三方合并保留本机世界总开关，整库覆盖/恢复仍须手动开启。
     AgentExecutionLease.objects.filter(token__startswith='life:').update(token='',until=None)
-    WorldActionRuntime.objects.filter(pk__in=['world','life-planner','life-idle-decision']).update(token='',until=None,enabled=False)
+    WorldActionRuntime.objects.filter(pk__in=['life-planner','life-idle-decision']).update(token='',until=None,enabled=False)
+    world_updates={'token':'','until':None}
+    if disable_world_runner:
+        world_updates['enabled']=False
+    WorldActionRuntime.objects.filter(pk='world').update(**world_updates)

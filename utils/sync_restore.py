@@ -166,7 +166,7 @@ class SnapshotRestorer:
         return self.integrity_guard(label, run, relax=True)
 
 
-    def apply_snapshot_data(self, data_list, remote_meta=None, *, full_overwrite=False, should_abort=None, integrity='strict'):
+    def apply_snapshot_data(self, data_list, remote_meta=None, *, full_overwrite=False, should_abort=None, integrity='strict', preserve_world_runner=False):
         """把快照写回数据库。full_overwrite 用于整库覆盖。integrity=repair 时领域校验改为提示，写完后由调用方整理。"""
         relax = integrity == 'repair'
 
@@ -435,9 +435,9 @@ class SnapshotRestorer:
             from system_settings.agent_world.fishing.sync import reconcile as reconcile_fishing
             self._guard_tx('钓鱼恢复', reconcile_fishing, relax=relax)
             from system_settings.agent_world.life_sync import reconcile_life
-            self._guard_tx('生活恢复', reconcile_life, relax=relax)
+            self._guard_tx('生活恢复', lambda: reconcile_life(disable_world_runner=not preserve_world_runner), relax=relax)
             from system_settings.agent_world.social_sync import reconcile_social
-            self._guard_tx('社交恢复', reconcile_social, relax=relax)
+            self._guard_tx('社交恢复', lambda: reconcile_social(disable_world_runner=not preserve_world_runner), relax=relax)
             # Validate the original source first. Adding legacy policy defaults earlier
             # would change LifeConfig's fingerprint and reject valid old snapshots.
             from system_settings.decision.restore import normalize_policy

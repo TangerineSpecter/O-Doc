@@ -72,7 +72,7 @@ export default function WhiteboardManagePage() {
 
     return (
         <div
-            className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 pb-24"
+            className="app-container px-4 sm:px-6 lg:px-8 py-8 pb-24"
             onClick={() => setActiveMenuId(null)}
         >
             <ConfirmationModal
@@ -141,7 +141,7 @@ export default function WhiteboardManagePage() {
                     <p className="text-sm">没有找到匹配的白板</p>
                 </div>
             ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 min-[1800px]:grid-cols-4 min-[2800px]:grid-cols-5 gap-4">
                     {filteredDocuments.map(document => {
                         const stats = getBoardStats(document);
                         return (

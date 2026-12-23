@@ -180,7 +180,7 @@ export default function CategoriesPage() {
 
     return (
         <div
-            className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 animate-in fade-in slide-in-from-bottom-4 duration-500 pb-24"
+            className="app-container px-4 sm:px-6 lg:px-8 py-8 animate-in fade-in slide-in-from-bottom-4 duration-500 pb-24"
             onClick={() => setActiveMenuId(null)}>
 
             {/* Modals */}
@@ -299,7 +299,7 @@ export default function CategoriesPage() {
 
                 {/* Articles Rendering */}
                 <div
-                    className={viewMode === 'grid' ? "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" : "flex flex-col gap-3"}>
+                    className={viewMode === 'grid' ? "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 min-[1800px]:grid-cols-4 min-[2800px]:grid-cols-5 gap-4" : "flex flex-col gap-3"}>
                     {displayArticles.map((article) => (
                         <CategoryArticleCard
                             key={article.articleId}

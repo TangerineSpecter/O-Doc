@@ -69,7 +69,7 @@ export default function AgentWorldBanner({stats, theatreEvent, onOpenTheatre}: A
 
                 {/* 中间：小剧场即时单行胶囊 (截图 1 红框位置，在 >= md 屏幕单行嵌入显示) */}
                 {theatreEvent && onOpenTheatre && (
-                    <div className="hidden min-w-0 flex-1 md:flex items-center justify-start max-w-xl mx-2">
+                    <div className="hidden min-w-0 flex-1 md:flex items-center justify-start max-w-xl min-[1800px]:max-w-2xl min-[2200px]:max-w-3xl mx-2">
                         <SocialTheatreBannerTicker
                             event={theatreEvent}
                             onOpenTheatre={onOpenTheatre}
