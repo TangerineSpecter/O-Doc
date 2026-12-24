@@ -3,7 +3,7 @@ import base64
 from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
 
 from anthology.models import Anthology
@@ -21,6 +21,8 @@ PREVIEW_CSP = "default-src 'none'; img-src data:; font-src data:; style-src 'uns
 
 
 class HtmlPreviewView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request, article_id):
         article = get_object_or_404(get_visible_article_queryset(request), pk=article_id, content_format='html')
         reference = get_object_or_404(ArticleAsset, article=article, role='preview', asset__is_valid=True)

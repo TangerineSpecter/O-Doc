@@ -114,14 +114,7 @@ class AIProviderViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        with transaction.atomic():
-            server_id = instance.id
-            self.perform_destroy(instance)
-            for agent in Agent.objects.all():
-                if server_id not in (agent.mcp_servers or []):
-                    continue
-                agent.mcp_servers = [item for item in agent.mcp_servers if item != server_id]
-                agent.save(update_fields=['mcp_servers', 'updated_at'])
+        self.perform_destroy(instance)
         return success_result()
 
 
@@ -334,12 +327,5 @@ class AIModelViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        with transaction.atomic():
-            server_id = instance.id
-            self.perform_destroy(instance)
-            for agent in Agent.objects.all():
-                if server_id not in (agent.mcp_servers or []):
-                    continue
-                agent.mcp_servers = [item for item in agent.mcp_servers if item != server_id]
-                agent.save(update_fields=['mcp_servers', 'updated_at'])
+        self.perform_destroy(instance)
         return success_result()

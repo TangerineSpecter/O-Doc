@@ -10,6 +10,7 @@ from django.db.models import Prefetch, Q, Sum
 from django.http import FileResponse, HttpResponse
 from django.utils.cache import get_conditional_response
 from django.utils.http import quote_etag
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from article.models import Article
@@ -458,6 +459,7 @@ class ResourceDeleteView(APIView):
 
 class ResourceDownloadView(APIView):
     """下载资源视图"""
+    permission_classes = [AllowAny]
 
     def get(self, request, resource_id):
         """下载资源文件"""

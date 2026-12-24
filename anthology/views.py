@@ -4,6 +4,7 @@ from django.db.models import Count, F, Q, Window
 from django.db.models.functions import RowNumber
 from django.shortcuts import get_object_or_404
 from django.http import Http404
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 from rest_framework.exceptions import ValidationError
 from utils.response_utils import valid_result
@@ -276,6 +277,7 @@ class AnthologyCreateView(APIView):
 
 class AnthologyDetailView(APIView):
     """根据coll_id获取文集详情接口"""
+    permission_classes = [AllowAny]
 
     def get(self, request, coll_id):
         # 使用coll_id查询文集
@@ -302,6 +304,7 @@ class AnthologyListView(APIView):
     文集列表视图
     游客查询公开文集；登录用户查询公开文集和自己创建的私密文集，每个文集包含前3个文章
     """
+    permission_classes = [AllowAny]
 
     def get(self, request):
         try:

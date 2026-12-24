@@ -1,3 +1,4 @@
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from article.access import can_access_anthology
@@ -9,6 +10,7 @@ from utils.response_utils import error_result, success_result
 
 class ImageReviewListView(APIView):
     """一张照片已保存的评价。没有评价时综合分为空。"""
+    permission_classes = [AllowAny]
 
     def get(self, request, image_id):
         image = Image.objects.filter(image_id=image_id, is_valid=True).first()

@@ -16,7 +16,7 @@ from django.db.models import Avg, Prefetch, Q, prefetch_related_objects
 from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from PIL import Image as PILImage
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
 from system_settings.sync_state import permanent_deletion, record_bulk_change
 
@@ -310,6 +310,7 @@ class ArticleDetailView(APIView):
     """
     文章详情视图
     """
+    permission_classes = [AllowAny]
 
     def get(self, request, article_id):
         try:
@@ -589,6 +590,7 @@ class ArticleListView(APIView):
     - 支持分类ID查询
     - 支持关键词查询（标题模糊检索）
     """
+    permission_classes = [AllowAny]
 
     def get(self, request):
         try:
@@ -669,6 +671,7 @@ class ArticleTreeListView(APIView):
     树形结构文章列表视图，按文集ID返回树形结构的文章列表
     - coll_id：文集ID，必传参数
     """
+    permission_classes = [AllowAny]
 
     def get(self, request):
         try:

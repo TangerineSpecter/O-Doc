@@ -104,25 +104,6 @@ def _json_safe(value):
 
 
 class SystemConfigViewSet(viewsets.ViewSet):
-    def get_permissions(self):
-        if self.action in {
-            'get_system_mcp_config',
-            'save_system_mcp_config',
-            'regenerate_system_mcp_key',
-            'export_local_backup',
-            'import_local_backup',
-            'get_webdav_config',
-            'get_webdav_status',
-            'cancel_webdav_sync',
-            'save_webdav_config',
-            'sync_to_webdav',
-            'sync_from_webdav',
-            'get_sync_history',
-            'restore_sync_history',
-        }:
-            return [IsAuthenticated()]
-        return super().get_permissions()
-
     """
     专门处理系统全局配置的接口 (如默认模型)
     """

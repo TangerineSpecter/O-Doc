@@ -5,7 +5,8 @@ from django.conf import settings
 from django.http import Http404
 from django.db.models import Q
 from django.views.static import serve
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny
 
 from assets.image_compression import SUPPORTED_IMAGE_EXTENSIONS
 from assets.models import Asset
@@ -16,6 +17,7 @@ from assets.views import can_read_asset, can_read_asset_via_article
 
 
 @api_view(['GET'])
+@permission_classes([AllowAny])
 def serve_legacy_media(request, path):
     relative = PurePosixPath(path.replace('\\', '/'))
     parts = relative.parts

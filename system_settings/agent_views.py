@@ -60,15 +60,12 @@ class AgentViewSet(LoadoutPortraitActions, viewsets.ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())
-        page = self.paginate_queryset(queryset)
-        agents = list(page if page is not None else queryset)
+        agents = list(queryset)
         from .agent_world.execution import resident_stamina
         context = self.get_serializer_context()
         context['stamina_map'] = resident_stamina(agents)
         serializer = self.get_serializer(agents, many=True, context=context)
-        if page is not None:
-            return self.get_paginated_response(serializer.data)
-        return Response(serializer.data)
+        return success_result(serializer.data)
 
     def get_object(self):
         agent = super().get_object()
@@ -275,9 +272,6 @@ class AgentViewSet(LoadoutPortraitActions, viewsets.ModelViewSet):
             from .feishu_im_ws import _feishu_im_ws_manager
             _feishu_im_ws_manager.sync_agent(agent_id)
         transaction.on_commit(sync_connection)
-
-    def list(self, request, *args, **kwargs):
-        return success_result(self.get_serializer(self.filter_queryset(self.get_queryset()), many=True).data)
 
     @guarded
     def create(self, request, *args, **kwargs):

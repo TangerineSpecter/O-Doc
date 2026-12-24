@@ -2,6 +2,7 @@ import re
 
 from django.db.models import F, Max, Q, Window
 from django.db.models.functions import RowNumber
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from article.models import Article, Image
@@ -67,6 +68,7 @@ def build_excerpt(value, keyword, max_length=120):
 
 class GlobalSearchView(APIView):
     """统一搜索文章、闪念、图片与资源。"""
+    permission_classes = [AllowAny]
 
     def get(self, request):
         try:
@@ -81,6 +83,7 @@ class GlobalSearchView(APIView):
 
             selected_types = normalize_types(request.GET.get('types', ''))
             limit = normalize_limit(request.GET.get('limit'))
+            is_authenticated = bool(request.user and request.user.is_authenticated)
             current_user_id = get_current_user_identifier(request)
             visible_anthologies = list(get_visible_anthology_queryset(request).values('coll_id', 'title', 'type'))
             anthology_map = {item['coll_id']: item for item in visible_anthologies}
@@ -123,7 +126,7 @@ class GlobalSearchView(APIView):
                         },
                     })
 
-            if 'memo' in selected_types:
+            if is_authenticated and 'memo' in selected_types:
                 memos = Memo.objects.filter(
                     user_id=current_user_id,
                     is_valid=True,
@@ -230,7 +233,7 @@ class GlobalSearchView(APIView):
                         },
                     })
 
-            if 'resource' in selected_types:
+            if is_authenticated and 'resource' in selected_types:
                 resources = Asset.objects.filter(
                     is_valid=True,
                     uploader=current_user_id,
@@ -264,7 +267,7 @@ class GlobalSearchView(APIView):
                         },
                     })
 
-            if 'prompt' in selected_types:
+            if is_authenticated and 'prompt' in selected_types:
                 prompts = PromptTemplate.objects.filter(user_id=current_user_id, is_valid=True).filter(
                     Q(title__icontains=keyword) | Q(description__icontains=keyword) |
                     Q(positive_template__icontains=keyword) | Q(negative_template__icontains=keyword) |

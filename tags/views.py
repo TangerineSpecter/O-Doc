@@ -1,5 +1,6 @@
 from django.shortcuts import get_object_or_404
 from django.db.models import Count, Q
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from article.models import Article
@@ -27,6 +28,7 @@ class TagCreateView(APIView):
 
 class TagDetailView(APIView):
     """根据tag_id获取标签详情接口"""
+    permission_classes = [AllowAny]
 
     def get(self, request, tag_id):
         # 使用tag_id查询标签
@@ -38,6 +40,7 @@ class TagDetailView(APIView):
 
 class TagListView(APIView):
     """标签列表视图"""
+    permission_classes = [AllowAny]
 
     def get(self, request):
         try:

@@ -1,4 +1,5 @@
 from django.db.models import Avg, Count
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from article.agent_post_comment_ratings import comment_ratings
@@ -12,6 +13,8 @@ from utils.response_utils import error_result, success_result
 
 
 class AgentPostCommentListCreateView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request, article_id):
         try:
             article = Article.objects.filter(article_id=article_id, is_valid=True).first()
@@ -63,6 +66,8 @@ class AgentPostCommentListCreateView(APIView):
 
 
 class AgentPostLatestCommentListView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request, coll_id):
         try:
             if not can_access_anthology(request, coll_id, 'agent'):
@@ -89,6 +94,8 @@ class AgentPostLatestCommentListView(APIView):
 
 
 class AgentPostRatingView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request, article_id):
         try:
             article = Article.objects.filter(article_id=article_id, is_valid=True).first()

@@ -6,6 +6,7 @@ from django.db.models.functions import Coalesce
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from anthology.models import Anthology
@@ -37,6 +38,7 @@ class ImageListView(APIView):
     """
     图片列表视图 - 获取指定文集下的所有图片
     """
+    permission_classes = [AllowAny]
 
     def get(self, request, coll_id):
         try:
@@ -62,6 +64,7 @@ class ImageDetailView(APIView):
     """
     图片详情视图 - 获取单张图片详情
     """
+    permission_classes = [AllowAny]
 
     def get(self, request, image_id):
         try:

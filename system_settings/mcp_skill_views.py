@@ -264,7 +264,7 @@ def _sync_scanned_system_mcp_servers(request, value):
     )
     from system_mcp.views import VISIBLE_MARKET_TOOL_NAMES
     _sync_builtin_system_mcp_server(request, value, '世界市场 MCP', '/api/system-mcp/market/',
-        '查询世界市场并交易，仅可操作当前Agent资产。', VISIBLE_MARKET_TOOL_NAMES)
+        '查询世界市场并交易，仅可操作当前Agent资产。', _system_mcp_tools(VISIBLE_MARKET_TOOL_NAMES))
     _sync_builtin_system_mcp_server(
         request,
         value,

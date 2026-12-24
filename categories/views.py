@@ -1,5 +1,6 @@
 from django.shortcuts import get_object_or_404
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from article.models import Article
@@ -41,6 +42,7 @@ class CategoryCreateView(APIView):
 
 class CategoryDetailView(APIView):
     """根据category_id获取分类详情接口"""
+    permission_classes = [AllowAny]
 
     def get(self, request, category_id):
         # 使用category_id查询分类
@@ -52,6 +54,7 @@ class CategoryDetailView(APIView):
 
 class CategoryListView(APIView):
     """分类列表视图"""
+    permission_classes = [AllowAny]
     pagination_class = CategoryPagination
 
     def get(self, request):

@@ -164,20 +164,7 @@ def fetch_stdio_tools(command, args, env=None, timeout=6):
             env=proc_env
         )
     except FileNotFoundError:
-        try:
-            cmd_str = f"{command} " + " ".join([f'"{arg}"' if " " in arg else arg for arg in args])
-            proc = subprocess.Popen(
-                cmd_str,
-                shell=True,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                env=proc_env
-            )
-        except Exception as e:
-            return [], f"启动命令失败: {str(e)}"
+        return [], f"未找到可执行命令: {command}"
     except Exception as e:
         return [], f"启动命令失败: {str(e)}"
 

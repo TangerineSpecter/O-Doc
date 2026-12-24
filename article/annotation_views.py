@@ -1,4 +1,5 @@
 from django.shortcuts import get_object_or_404
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from article.access import can_access_anthology, get_visible_article_queryset
@@ -21,6 +22,8 @@ from utils.response_utils import error_result, success_result
 
 
 class ArticleAnnotationListCreateView(APIView):
+    permission_classes = [AllowAny]
+
     def get(self, request):
         try:
             article_id = request.GET.get('articleId') or request.GET.get('article_id')
